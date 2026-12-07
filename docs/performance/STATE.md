@@ -15,10 +15,10 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: E002, queued
+- Active experiment and phase: E002, baseline analysis and wait instrumentation
 - Base and working commits: E001 benchmark build `d0057a2`; fetch `macbox-perf` for current head
 - Current process and log: verify on open; E001 local path above
 - Last verified result: [E001](EXPERIMENTS.md#e001--instrumented-restart)
-- Next concrete action: recover E001 and establish the matched E002 control
+- Next concrete action: quantify the serial backlog in the running E001 trace and validate a shared-event wait trace before a matched replay
 - Blockers and recovery: none recorded; use bridge tracing if Instruments is unavailable
 - Pending checks, local commits or push: verify on open
