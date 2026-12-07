@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::SubmittedSegment;
@@ -215,8 +215,25 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
 
+/// Time callers spent blocked on the queues' lock, and the completion
+/// thread's share of it (`MACBOX_METAL_STATS`).
+static STATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static COMP_STATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+/// Completion-thread rounds that finished something, and their pay time.
+static COMP_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static COMP_PAY_NS: AtomicU64 = AtomicU64::new(0);
+
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    if !stats_timing_on() {
+        return STATE.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some(s) = try_state() {
+        return s;
+    }
+    let t = Instant::now();
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    STATE_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    s
 }
 
 fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
@@ -732,8 +749,15 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let exec_n = EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
     let sub_wait = SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
+    let lock_wait = STATE_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let comp_lock = COMP_STATE_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let comp_rounds = COMP_ROUNDS.swap(0, Ordering::Relaxed) as f64 / f;
+    let comp_pay = COMP_PAY_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let (ev_n, ev_us) = crate::fence::take_stats_waited();
+    let (ev_n, ev_ms) = (ev_n as f64 / f, ev_us as f64 / 1e3 / f);
+    let polls = crate::fence::take_polls() as f64 / f;
     format!(
-        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1}"
+        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} lock_wait={lock_wait:.2}ms comp_lock={comp_lock:.2}ms comp_rounds={comp_rounds:.1} comp_pay={comp_pay:.2}ms fence_ev={ev_n:.1}/{ev_ms:.2}ms fence_polls={polls:.0}"
     )
 }
 
@@ -1092,8 +1116,18 @@ fn workers() {
                     c.owed.front().map_or(0, |(serial, _)| *serial)
                 };
                 m.wait(next, Duration::from_millis(100));
+                let timed = stats_timing_on();
+                let t = timed.then(Instant::now);
                 if complete() {
-                    let mut s = state();
+                    if let Some(t) = t {
+                        COMP_ROUNDS.fetch_add(1, Ordering::Relaxed);
+                        COMP_PAY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let w = timed.then(Instant::now);
+                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = w {
+                        COMP_STATE_WAIT_NS.fetch_add(w.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                     pump(&mut s);
                 }
             }

@@ -84,6 +84,7 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 extern "system" fn completed(this: This) -> u64 {
+    POLLS.fetch_add(1, Ordering::Relaxed);
     // A title polling for a value: held work that may run now does first.
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     fence(this).value.load(Ordering::Acquire)
@@ -134,7 +135,10 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
         if reached {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
-            WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let us = since.elapsed().as_micros() as u64;
+            WAITED.1.fetch_add(us, Ordering::Relaxed);
+            STATS_WAITED.0.fetch_add(1, Ordering::Relaxed);
+            STATS_WAITED.1.fetch_add(us, Ordering::Relaxed);
         }
         !reached
     });
@@ -145,6 +149,26 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
 /// microseconds (the held-work frame line: work held back shows here as the
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// `GetCompletedValue` calls (a title polling a fence).
+static POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// `GetCompletedValue` calls since the last call.
+#[cfg(windows)]
+pub(crate) fn take_polls() -> u64 {
+    POLLS.swap(0, Ordering::Relaxed)
+}
+
+/// The same, for the Metal stats line (taken by its own reader, not the
+/// held-work frame line).
+static STATS_WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// Events set since the last call and their summed waits in microseconds
+/// (`crate::metal::queue::take_phase_stats`).
+#[cfg(windows)]
+pub(crate) fn take_stats_waited() -> (u64, u64) {
+    (STATS_WAITED.0.swap(0, Ordering::Relaxed), STATS_WAITED.1.swap(0, Ordering::Relaxed))
+}
 
 /// Events set since the last call and how long they waited, summed.
 #[cfg(windows)]
