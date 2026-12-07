@@ -382,6 +382,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    ray_queries: Map<u32, rayquery::OpenQuery>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1089,6 +1090,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            ray_queries: Map::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -4433,6 +4435,14 @@ impl<'a> Lower<'a> {
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|what| {
+                Stop::Fail(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what,
+                })
+            });
+        }
         let offset = inst.machine.offset;
         let name = inst.name();
         self.mask_ok = match self.mask_data {

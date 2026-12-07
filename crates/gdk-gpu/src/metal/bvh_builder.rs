@@ -31,6 +31,19 @@ pub fn enabled() -> bool {
     })
 }
 
+/// Whether hardware `RayQuery` shader substitution is active (`MACBOX_METAL_HW_RT_SHADERS=1`).
+/// Only then should dim-11 RTAS SRV slots bind `IRRaytracingAccelerationStructureGPUHeader`
+/// instead of the raw title-memory BVH buffer read by software `bvh.rs`.
+pub(crate) fn hw_rt_shaders_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        enabled()
+            && std::env::var("MACBOX_METAL_HW_RT_SHADERS")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Original `XboxBvhBuilder.dll` entry points saved when the IAT is bound.
 static ORIG_PREBUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BUILD: AtomicUsize = AtomicUsize::new(0);
@@ -39,11 +52,105 @@ static ORIG_COPY: AtomicUsize = AtomicUsize::new(0);
 
 static BLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
+static BLAS_CPU_US: AtomicU64 = AtomicU64::new(0);
+static TLAS_CPU_US: AtomicU64 = AtomicU64::new(0);
+static TLAS_INSTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TLAS_MATCHED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
+struct BlasEntry {
+    blas: Blas,
+    refittable: bool,
+    last_used_tlas: u64,
+}
+
+static BLAS_MAP: OnceLock<Mutex<HashMap<u64, BlasEntry>>> = OnceLock::new();
+static BLAS_ALIAS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
+static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 
-fn blas_map() -> &'static Mutex<HashMap<u64, Blas>> {
+/// Single 32 MiB ring staging buffer for decoded format 53 indices, format 16
+/// vertices, and TLAS instance descriptors — eliminates per-geometry buffer
+/// allocations and residency-set churn during streaming/load.
+const RT_STAGING_SIZE: usize = 32 << 20;
+
+/// Returns true if `[va, va + len)` is committed readable memory in the title's
+/// address space (`VirtualQuery`), preventing access violations on GPU-only or
+/// unmapped addresses.
+fn is_readable(va: u64, len: usize) -> bool {
+    if va == 0 || len == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            VirtualQuery(
+                va as *const std::ffi::c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.State != MEM_COMMIT {
+            return false;
+        }
+        if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        (va as usize).saturating_add(len) <= end
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (va, len);
+        true
+    }
+}
+struct StagingRing {
+    handle: u64,
+    cpu: *mut u8,
+    cap: usize,
+    head: usize,
+}
+// SAFETY: `cpu` points into a shared Metal buffer valid for the process lifetime,
+// and all accesses are serialized under `RT_STAGING`'s mutex.
+unsafe impl Send for StagingRing {}
+
+static RT_STAGING: OnceLock<Mutex<Option<StagingRing>>> = OnceLock::new();
+
+fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
+    let need = (bytes.max(16) + 15) & !15;
+    if need > RT_STAGING_SIZE {
+        return None;
+    }
+    let cell = RT_STAGING.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = match guard.as_mut() {
+        Some(r) => r,
+        None => {
+            let buf = m.new_buffer(RT_STAGING_SIZE)?;
+            guard.insert(StagingRing {
+                handle: buf.handle,
+                cpu: buf.cpu as *mut u8,
+                cap: RT_STAGING_SIZE,
+                head: 0,
+            })
+        }
+    };
+    if ring.head + need > ring.cap {
+        ring.head = 0;
+    }
+    let off = ring.head;
+    ring.head += need;
+    // SAFETY: `off + need <= ring.cap`.
+    let ptr = unsafe { ring.cpu.add(off) };
+    Some((ring.handle, off as u64, ptr))
+}
+
+fn blas_map() -> &'static Mutex<HashMap<u64, BlasEntry>> {
     BLAS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -135,12 +242,16 @@ pub fn hook_symbol(symbol: &str, original: usize) -> Option<usize> {
     None
 }
 
-/// Returns `(blas_built, tlas_built)` counters for telemetry.
-pub fn stats() -> (u64, u64) {
-    (
-        BLAS_BUILT.load(Ordering::Relaxed),
-        TLAS_BUILT.load(Ordering::Relaxed),
-    )
+/// Returns `(blas_built, tlas_built, blas_cpu_ms, tlas_cpu_ms, avg_insts, avg_matched)` for telemetry.
+pub fn stats() -> (u64, u64, u64, u64, u64, u64) {
+    let b = BLAS_BUILT.load(Ordering::Relaxed);
+    let t = TLAS_BUILT.load(Ordering::Relaxed);
+    let bus = BLAS_CPU_US.swap(0, Ordering::Relaxed) / 1000;
+    let tus = TLAS_CPU_US.swap(0, Ordering::Relaxed) / 1000;
+    let insts = TLAS_INSTS_TOTAL.load(Ordering::Relaxed);
+    let matched = TLAS_MATCHED_TOTAL.load(Ordering::Relaxed);
+    let denom = t.max(1);
+    (b, t, bus, tus, insts / denom, matched / denom)
 }
 
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
@@ -154,6 +265,9 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs);
+    if hw_rt_shaders_enabled() {
+        return;
+    }
     let orig = ORIG_BUILD.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8) =
@@ -180,9 +294,16 @@ pub extern "system" fn rehydrate(
 }
 
 pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
-    // Alias/register destination VA if source has a built TLAS header.
+    // Alias/register destination VA for both TLAS headers and compacted/copied BLASes.
     if let Some(hdr) = rt::lookup_tlas_header(source) {
         rt::register_tlas_header(dest, hdr);
+    }
+    if dest != 0 && source != 0 {
+        BLAS_ALIAS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dest, source);
     }
     let orig = ORIG_COPY.load(Ordering::Acquire);
     if orig != 0 {
@@ -195,6 +316,10 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
 fn shadow_build_batch(count: u32, descs: *const u8) {
     let Some(m) = super::metal() else { return };
     if descs.is_null() || count == 0 || !m.supports_raytracing() {
+        return;
+    }
+    let total_bytes = (count as usize).saturating_mul(std::mem::size_of::<D3d12BuildDesc>());
+    if !is_readable(descs as u64, total_bytes) {
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(descs.cast::<D3d12BuildDesc>(), count as usize) };
@@ -297,17 +422,25 @@ pub(crate) fn decode_format16_vertices(
 }
 
 fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
+    let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
         return;
     }
     let n = d.inputs.num_descs as usize;
+    let table_bytes = if d.inputs.descs_layout == 1 {
+        n.saturating_mul(8)
+    } else {
+        n.saturating_mul(std::mem::size_of::<D3d12GeomDesc>())
+    };
+    if !is_readable(d.inputs.data, table_bytes) {
+        return;
+    }
     let mut geoms = Vec::with_capacity(n);
-    let mut temp_bufs: Vec<u64> = Vec::new();
     for i in 0..n {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
                 let ptr = *(d.inputs.data as *const *const D3d12GeomDesc).add(i);
-                if ptr.is_null() {
+                if ptr.is_null() || !is_readable(ptr as u64, std::mem::size_of::<D3d12GeomDesc>()) {
                     continue;
                 }
                 *ptr
@@ -316,9 +449,6 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
         };
         if g.ty != 0 || g.tris.vertex_buffer_va == 0 {
-            for h in temp_bufs {
-                m.release(h);
-            }
             return;
         }
         let swap_corners = (g.tris.vertex_stride & 0x8000) != 0;
@@ -328,97 +458,78 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 {
             let vbytes = u64::from(g.tris.vertex_count).saturating_mul(stride.max(12)).max(12);
             let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) else {
-                for h in temp_bufs {
-                    m.release(h);
-                }
                 return;
             };
             (vplace.handle, vplace.offset, stride.max(12))
         } else if g.tris.vertex_format == 16 && g.tris.vertex_buffer_va >= 32 {
             let vc = g.tris.vertex_count as usize;
+            let vlen = vc.saturating_mul(stride as usize);
+            if !is_readable(g.tris.vertex_buffer_va - 32, 32 + vlen) {
+                return;
+            }
             let hdr_ptr = (g.tris.vertex_buffer_va - 32) as *const [u32; 8];
             let hdr = unsafe { hdr_ptr.read_unaligned() };
             let vsrc = unsafe {
-                std::slice::from_raw_parts(
-                    g.tris.vertex_buffer_va as *const u8,
-                    vc.saturating_mul(stride as usize),
-                )
+                std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
             };
             let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
             let bytes = (decoded.len() * 12).max(16);
-            let Some(vb) = m.new_buffer(bytes) else {
-                for h in temp_bufs {
-                    m.release(h);
-                }
+            let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                 return;
             };
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     decoded.as_ptr().cast::<u8>(),
-                    vb.cpu as *mut u8,
+                    sptr,
                     decoded.len() * 12,
                 );
             }
-            temp_bufs.push(vb.handle);
-            (vb.handle, 0, 12)
+            (sh, soff, 12)
         } else {
-            for h in temp_bufs {
-                m.release(h);
-            }
             return;
         };
 
         let (ihandle, ioff, itype, icount) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
             if g.tris.index_format == 53 {
                 let tris = (g.tris.index_count as usize) / 3;
-                // Read header to bound slice safely.
+                if !is_readable(g.tris.index_buffer_va, 12) {
+                    return;
+                }
                 let hdr = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
                 };
                 let blocks = (u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0x1FFFF) as usize;
                 let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
                 let est = 12 + blocks * 16 + words * 4 + (tris * 6).max(1024);
+                if !is_readable(g.tris.index_buffer_va, est) {
+                    return;
+                }
                 let isrc = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
                 };
                 let Some(decoded) = decode_format53_indices(isrc, tris, swap_corners) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
                     return;
                 };
                 let bytes = (decoded.len() * 2).max(16);
-                let Some(ib) = m.new_buffer(bytes) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
+                let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                     return;
                 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         decoded.as_ptr().cast::<u8>(),
-                        ib.cpu as *mut u8,
+                        sptr,
                         decoded.len() * 2,
                     );
                 }
-                temp_bufs.push(ib.handle);
-                (ib.handle, 0, 1u64, decoded.len() as u64)
+                (sh, soff, 1u64, decoded.len() as u64)
             } else {
                 let (it, esz) = match g.tris.index_format {
                     57 => (1u64, 2u64), // R16_UINT
                     42 => (2u64, 4u64), // R32_UINT
-                    _ => {
-                        for h in temp_bufs {
-                            m.release(h);
-                        }
-                        return;
-                    }
+                    _ => return,
                 };
                 let ibytes = u64::from(g.tris.index_count).saturating_mul(esz).max(esz);
                 let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
                     return;
                 };
                 (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
@@ -441,49 +552,93 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         });
     }
     if geoms.is_empty() {
-        for h in temp_bufs {
-            m.release(h);
-        }
         return;
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    let built = m.rt_build_blas(&geoms, !temp_bufs.is_empty(), allow_refit);
-    for h in temp_bufs {
-        m.release(h);
+    let perform_update = (d.inputs.flags & 2) != 0;
+    let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
+    if perform_update {
+        let existing_handle = blas_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&d.dest_va)
+            .and_then(|e| {
+                e.last_used_tlas = tlas_gen;
+                e.refittable.then_some(e.blas.handle)
+            });
+        if let Some(h) = existing_handle
+            && m.rt_refit_blas(h, &geoms, false)
+        {
+            BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+            BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return;
+        }
     }
-    if let Some(blas) = built {
+    if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit || perform_update) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+        // Defer freeing replaced BLAS handles until after two TLAS rebuilds so
+        // no active TLAS references a freed BLAS (`Invalid Resource`) while
+        // preventing unbounded residency growth.
         if let Some(old) = blas_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(d.dest_va, blas)
+            .insert(
+                d.dest_va,
+                BlasEntry {
+                    blas,
+                    refittable: allow_refit || perform_update,
+                    last_used_tlas: tlas_gen,
+                },
+            )
         {
-            m.release(old.handle);
+            RETIRED_BLAS_CURR
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(old.blas.handle);
         }
     }
+    BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
+    let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
         return;
     }
     let n = d.inputs.num_descs as usize;
+    if !is_readable(
+        d.inputs.data,
+        n.saturating_mul(std::mem::size_of::<D3d12InstanceDesc>()),
+    ) {
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(d.inputs.data as *const D3d12InstanceDesc, n) };
     let mut blas_handles: Vec<u64> = Vec::new();
     let mut blas_index: HashMap<u64, u32> = HashMap::new();
     let mut metal_insts: Vec<MetalInstanceDesc> = Vec::with_capacity(n);
+    let mut matched_insts = 0u64;
+    let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
     {
-        let map = blas_map().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = blas_map().lock().unwrap_or_else(|e| e.into_inner());
+        let aliases = BLAS_ALIAS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for inst in src {
             let mask = ((inst.id_and_mask >> 24) & 0xFF) as u8;
             if mask == 0 || inst.blas_va == 0 {
                 metal_insts.push(MetalInstanceDesc::default());
                 continue;
             }
-            let Some(blas) = map.get(&inst.blas_va) else {
+            let resolved_va = aliases.get(&inst.blas_va).copied().unwrap_or(inst.blas_va);
+            let Some(entry) = map.get_mut(&resolved_va) else {
                 metal_insts.push(MetalInstanceDesc::default());
                 continue;
             };
+            entry.last_used_tlas = tlas_gen;
+            let blas = &entry.blas;
+            matched_insts += 1;
             let idx = *blas_index.entry(blas.handle).or_insert_with(|| {
                 let id = blas_handles.len() as u32;
                 blas_handles.push(blas.handle);
@@ -497,35 +652,72 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 opaque,
             ));
         }
+        // Evict stale BLASes unreferenced for >600 TLAS builds (~30s) when the
+        // map grows past 2,048 entries so residency stays bounded on long runs.
+        if map.len() > 2048 && tlas_gen > 600 {
+            let cutoff = tlas_gen - 600;
+            let mut evicted = Vec::new();
+            map.retain(|_, e| {
+                if e.last_used_tlas < cutoff {
+                    evicted.push(e.blas.handle);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !evicted.is_empty() {
+                RETIRED_BLAS_CURR
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(evicted);
+            }
+        }
     }
     if blas_handles.is_empty() {
         return;
     }
     let byte_len = (metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>()).max(64);
-    let Some(ibuf) = m.new_buffer(byte_len) else {
+    let Some((sh, soff, sptr)) = alloc_staging(m, byte_len) else {
         return;
     };
     unsafe {
         std::ptr::copy_nonoverlapping(
             metal_insts.as_ptr().cast::<u8>(),
-            ibuf.cpu as *mut u8,
+            sptr,
             metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>(),
         );
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    if let Some(tlas) = m.rt_build_tlas(ibuf.handle, 0, metal_insts.len() as u64, &blas_handles, false, allow_refit) {
+    if let Some(tlas) = m.rt_build_tlas(sh, soff, metal_insts.len() as u64, &blas_handles, false, allow_refit) {
         TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+        TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
+        TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);
         rt::register_tlas_header(d.dest_va, tlas.header_gpu_va);
         if let Some(old) = tlas_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(d.dest_va, tlas)
         {
-            m.release(old.header_handle);
-            m.release(old.handle);
+            super::memory::bury_view(old.header_handle);
+            super::memory::bury_view(old.handle);
+        }
+        // Advance the two-generation BLAS retirement ring now that a new TLAS
+        // has been built against the current BLAS_MAP.
+        let prev = RETIRED_BLAS_PREV.get_or_init(|| Mutex::new(Vec::new()));
+        let curr = RETIRED_BLAS_CURR.get_or_init(|| Mutex::new(Vec::new()));
+        let mut to_bury = Vec::new();
+        {
+            let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
+            let mut c = curr.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *p, &mut to_bury);
+            std::mem::swap(&mut *p, &mut *c);
+        }
+        for h in to_bury {
+            super::memory::bury_view(h);
         }
     }
-    m.release(ibuf.handle);
+    TLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -113,6 +113,26 @@ pub(crate) fn unregister_tlas_header(title_va: u64) {
     }
 }
 
+/// Returns the GPU VA of a valid 0-instance Metal TLAS header so unbound
+/// dim-11 RTAS SRV slots miss cleanly in hardware `RayQuery` instead of
+/// triggering `kIOGPUCommandBufferCallbackErrorInvalidResource`.
+pub(crate) fn null_tlas_header_va() -> Option<u64> {
+    static NULL_TLAS: OnceLock<Option<u64>> = OnceLock::new();
+    *NULL_TLAS.get_or_init(|| {
+        let m = crate::metal::metal()?;
+        if !m.supports_raytracing() {
+            return None;
+        }
+        let ibuf = m.new_buffer(64)?;
+        let tlas = m.rt_build_tlas(ibuf.handle, 0, 0, &[], true, false)?;
+        let va = tlas.header_gpu_va;
+        // Keep `tlas` + `ibuf` alive for process lifetime.
+        std::mem::forget(tlas);
+        let _ = ibuf;
+        Some(va)
+    })
+}
+
 impl Metal {
     /// Returns true if the host Metal device supports hardware ray tracing.
     pub(crate) fn supports_raytracing(&self) -> bool {
@@ -181,6 +201,23 @@ impl Metal {
             gpu_resource_id: a.gpu_resource_id,
             size: a.as_size,
         })
+    }
+
+    pub(crate) fn rt_refit_blas(
+        &self,
+        handle: u64,
+        geoms: &[RtGeomDesc],
+        sync: bool,
+    ) -> bool {
+        let mut a = RtBuildArgs {
+            kind: 0,
+            count: geoms.len() as u64,
+            geoms_ptr: geoms.as_ptr() as u64,
+            flags: u64::from(sync) | 2 | 4,
+            handle,
+            ..Default::default()
+        };
+        unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
     }
 
     pub(crate) fn rt_build_tlas(
@@ -290,6 +327,109 @@ mod tests {
         unregister_tlas_header(0x1234_0000);
         assert_eq!(lookup_tlas_header(0x1234_0000), None);
 
+        m.release(tlas.header_handle);
+        m.release(tlas.handle);
+        m.release(blas.handle);
+        m.release(ibuf.handle);
+        m.release(vbuf.handle);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn metal_hardware_rayquery_hits_triangle() {
+        const RAYQUERY_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-rayquery.dxil"));
+        let m = crate::metal::metal().expect("Metal backend must be initialized");
+        assert!(m.supports_raytracing());
+
+        // Single triangle in XY plane at z = 2.0 covering (0, 0).
+        let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 2.0], [3.0, -1.0, 2.0], [-1.0, 3.0, 2.0]];
+        let vbuf = m.new_buffer(64).expect("vertex buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                vbuf.cpu as *mut u8,
+                std::mem::size_of_val(&verts),
+            );
+        }
+        let geom = RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            opaque: 1,
+            ..Default::default()
+        };
+        let blas = m.rt_build_blas(&[geom], true, false).expect("blas");
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, true);
+        let ibuf = m.new_buffer(64).expect("instance buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const inst).cast::<u8>(),
+                ibuf.cpu as *mut u8,
+                std::mem::size_of::<MetalInstanceDesc>(),
+            );
+        }
+        let tlas = m
+            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], true, false)
+            .expect("tlas");
+
+        // Output buffer (16 bytes) and 2-entry ResourceDescriptorHeap (48 bytes).
+        let out_buf = m.new_buffer(64).expect("output buffer");
+        let heap = m.new_buffer(64).expect("descriptor heap");
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Entry {
+            gpu: u64,
+            view: u64,
+            metadata: u64,
+        }
+        let entries = [
+            // Slot 0: IRDescriptorTableSetAccelerationStructure(entry, tlas.header_gpu_va)
+            Entry {
+                gpu: tlas.header_gpu_va,
+                view: 0,
+                metadata: 0,
+            },
+            // Slot 1: RWByteAddressBuffer (64 bytes)
+            Entry {
+                gpu: out_buf.gpu,
+                view: 0,
+                metadata: 64,
+            },
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entries.as_ptr().cast::<u8>(),
+                heap.cpu as *mut u8,
+                std::mem::size_of_val(&entries),
+            );
+        }
+
+        let pipe = m
+            .compute_pipeline(RAYQUERY_DXIL)
+            .expect("metal-shaderconverter must compile cs_6_6 RayQuery");
+        let mut s = crate::metal::Stream::default();
+        s.dispatch(pipe.handle, [2, 1, 1], (heap.handle, 0), &[], [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit RayQuery");
+        m.wait(serial, std::time::Duration::from_secs(5));
+
+        let words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, 4) };
+        let hit0 = words[0];
+        let t0 = f32::from_bits(words[1]);
+        let hit1 = words[2];
+        assert_eq!(hit0, 1, "ray 0 at (0,0,0)->+Z must hit triangle at z=2");
+        assert!((t0 - 2.0).abs() < 1e-4, "expected t=2.0, got {t0}");
+        assert_eq!(hit1, 0, "ray 1 at (10,10,0)->+Z must miss");
+
+        m.release(pipe.handle);
+        m.release(heap.handle);
+        m.release(out_buf.handle);
         m.release(tlas.header_handle);
         m.release(tlas.handle);
         m.release(blas.handle);
