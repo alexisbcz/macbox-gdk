@@ -7071,7 +7071,7 @@ static NTSTATUS rt_build(void *p)
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL, NULL);
         }
 
         if (!rt_queue) {

@@ -196,6 +196,15 @@ struct CachedMetalView {
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
+    /// The slot's typed buffer view (`MACBOX_VIEW_CACHE_TYPED=1`): a hit
+    /// needs it still alive (not evicted by [`evict_unused_typed`]).
+    typed: Option<Weak<TypedView>>,
+}
+
+/// Whether typed buffer views enter the view cache (`MACBOX_VIEW_CACHE_TYPED=1`).
+fn cache_typed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_VIEW_CACHE_TYPED").is_some_and(|v| v == "1"))
 }
 
 struct ResolvedCachedView {
@@ -207,6 +216,7 @@ struct ResolvedCachedView {
     wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    typed: Option<Arc<TypedView>>,
 }
 
 static VIEW_CACHE: [RwLock<Vec<Option<CachedMetalView>>>; VIEW_CACHE_SHARDS] =
@@ -342,6 +352,14 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         }
         None => None,
     };
+    let typed = match &cached.typed {
+        Some(w) => {
+            let tv = w.upgrade()?;
+            tv.last_used.store(frame, Ordering::Relaxed);
+            Some(tv)
+        }
+        None => None,
+    };
     Some(ResolvedCachedView {
         entry: cached.entry,
         words: cached.words,
@@ -351,6 +369,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         wrap_id: cached.wrap_id,
         texture,
         depth,
+        typed,
     })
 }
 
@@ -1436,7 +1455,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        self.set_typed_slot(index, None);
+        self.set_typed_slot(index, hit.typed);
         self.set(index, hit.entry, late, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1503,7 +1522,7 @@ impl MetalHeap {
             && (kind == 0 || (kind == super::inline::PLACED && !self.sampler))
             && meta.missed_va == 0
             && new_texback.is_none()
-            && new_typed_view.is_none()
+            && (new_typed_view.is_none() || cache_typed())
             && (meta.cache_owner.is_some() || meta.cache_sampler || wrap_id != 0)
         {
             Some(CachedMetalView {
@@ -1520,6 +1539,7 @@ impl MetalHeap {
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
+                typed: new_typed_view.as_ref().map(Arc::downgrade),
             })
         } else {
             None
