@@ -18,6 +18,14 @@ Append a short record after every experiment, including inconclusive runs. Updat
 - **Interpretation:** The frame is latency-bound. The title repeatedly blocks on GPU completion for short submissions, and the host does not keep the GPU fed between those round trips. GPU execution alone does not explain the frame time. Descriptor-heap write faults are a measurable recurring host cost.
 - **Decision:** Test the `srt54558/macbox-gdk` fork (E003), which moves eviction off the submit thread, enables concurrent compute, reduces descriptor-heap write-fault contention and cuts encoder count. If it improves the matched scene, bisect its commits into reviewable changes on top of `macbox-perf`.
 
+## E003 — `srt54558/macbox-gdk` fork at `b45df64`, baseline launcher settings
+
+- **Question:** Do the fork's 46 commits (concurrent compute default, eviction moved off the submit thread, fewer descriptor-heap write faults, inline small copies, async low-wait shader compilation, paired wave64 lowering, NaN-safe IR) raise FPS in the matched slow scene?
+- **Setup:** Worktree `/Users/alex/game/macbox-srt` (branch `exp/srt-main`). Same CrossOver runtime, Series S, 1280×720 drawable and launcher keys as E002. Isolated copy of the warm Metal cache. The fork has no `MACBOX_METAL_SAMPLED_MIP_DROP` (PR #93), so that setting was ignored.
+- **Cold run:** The intro held 25–30 FPS with GPU time of 2–5 ms. In the heavy scene the low-wait compiler skipped 20k–99k operations per summary while compiling. After warm-up the scene ran at 0.6–1.9 FPS with 160–390 ms of GPU time per frame, compared with 3.4 FPS and 74 ms on the baseline.
+- **Warm run:** It reached the heavy scene at 3–4 FPS with 82 ms of GPU time and zero skips. GPU time then grew to 1.7 s, 3.5 s and 5.4 s per frame. The device reached 17.5 of 17.8 GiB working set and Metal began ignoring command buffers (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`). Afterwards the GPU did no work.
+- **Decision:** Reject the fork's defaults as a whole on this 24 GB Mac without a texture-memory cap. Next, E003b reruns with the fork's own 24 GB bench preset (`MAX_TEX_DIM=256`, RT compression, frame generation off). If it is stable, port its host-side changes one at a time onto `macbox-perf`, which keeps PR #93's mip drop.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
