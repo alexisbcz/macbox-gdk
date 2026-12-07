@@ -17,8 +17,8 @@ Replace this section's current values before starting a long run and after every
 
 - Active experiment and phase: E003, A/B of the `srt54558/macbox-gdk` fork (`b45df64`, 46 commits ahead of upstream main) against the E002 baseline
 - Base and working commits: baseline `042a385` (E002); variant worktree `/Users/alex/game/macbox-srt`, branch `exp/srt-main`
-- Current process and log: E003b launched 15:13 local, `MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_METAL_STATS=1 macbox-srt/target/fps-launch.sh`; log `/Users/alex/game/macbox-performance/e003/bench-preset.log`
-- Last verified result: [E003](EXPERIMENTS.md#e003--srt54558macbox-gdk-fork-at-b45df64-baseline-launcher-settings): fork defaults exhaust GPU memory on 24 GB
-- Next concrete action: compare the same warm slow scene (first summaries with ≥ 50 ms GPU) against E002; check GPU errors, skips and memory
+- Current process and log: E003c launched 15:21 local, same as E003b but `MACBOX_METAL_MAX_TEX_DIM=1024`; log `/Users/alex/game/macbox-performance/e003/tex1024.log`
+- Last verified result: [E003b](EXPERIMENTS.md#e003b--fork-with-its-own-24-gb-bench-preset): fork plus 256 px texture cap, 9.86 FPS median in the heavy scene (baseline 3.39)
+- Next concrete action: compare E003c with E003b; then resolve the 42-hunk merge of `srt/main` into `macbox-perf` (worktree `/Users/alex/game/macbox-host`, branch `exp/srt-host`) so PR #93 mip drop and the fork coexist
 - Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
 - Pending checks, local commits or push: none
