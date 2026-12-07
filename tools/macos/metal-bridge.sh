@@ -4753,8 +4753,14 @@ static NTSTATUS submit(void *p)
                         bres[ri] = obj;
                     }
                 }
+                static int drop_cbarrier = -1;
+                if (drop_cbarrier < 0) {
+                    // Diagnostic only, wrong pictures: what compute barriers cost.
+                    const char *v = getenv("MACBOX_METAL_DROP_CBARRIER");
+                    drop_cbarrier = (v && v[0] == '1') ? 1 : 0;
+                }
                 if (compute && compute_dirty) {
-                    if (header & K_BARRIER_NO_COMPUTE) {
+                    if ((header & K_BARRIER_NO_COMPUTE) || drop_cbarrier) {
                         st_bc_skip++;
                     } else {
                         int wanted = (header & K_BARRIER_SCOPE_TEX_ONLY) ? 2
