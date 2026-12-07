@@ -318,14 +318,14 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let want_target = tb > target_high || pressure;
+        let want_target = tb > (1792 << 20) || (tb > target_high && !pressure);
         if !want_non_target && !want_target {
             return;
         }
         let min_age: u64 = if pressure {
-            4
+            60
         } else if lb + ub > total_high {
-            30
+            90
         } else {
             180
         };
@@ -337,7 +337,6 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             600
         };
-        let large_target_age: u64 = if target_heavy && pressure { 240 } else { 600 };
         let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
@@ -379,10 +378,6 @@ pub(crate) fn evict_unused(frame: u64) {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
-                if sz >= (2 << 20) && age >= large_target_age {
-                    target_cands.push((lu, k, mem, sz));
-                    continue;
-                }
                 if mem != 0 && sz > 0 && age >= overwrite_age {
                     let end = mem.saturating_add(sz as usize);
                     // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
@@ -408,20 +403,22 @@ pub(crate) fn evict_unused(frame: u64) {
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
     let min_age: u64 = if pressure {
-        4
+        60
     } else if live_b + unused_b > total_high {
-        30
+        90
     } else {
         180
     };
     // Pace LRU eviction into small batches so `BY_MEMORY`/`TEXTURES`/`GUARDS`
     // lock hold times stay sub-millisecond even during fast traversal.
-    let max_evict = if unused_b > (384 << 20) {
-        192
-    } else if unused_b > (192 << 20) || !over_hard {
-        128
+    let max_evict = if unused_b > (512 << 20) {
+        1024
+    } else if unused_b > (256 << 20) {
+        512
+    } else if unused_b > (128 << 20) || !over_hard {
+        256
     } else {
-        96
+        128
     };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);

@@ -59,10 +59,12 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -71,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 21
+#define ABI 22
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -93,6 +95,7 @@ static int render_barrier_pending;
 static id<MTLResidencySet> residency;
 static id<MTLResidencySet> residency_wraps;
 static id<MTLResidencySet> residency_recent;
+static id<MTLResidencySet> residency_rt;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_added;
 /* Allocations and bytes added to any residency set since the last commit (submit trace). */
@@ -100,6 +103,8 @@ static u64 residency_pending_allocs, residency_pending_bytes;
 static u64 residency_removed;
 static int residency_wraps_added;
 static u64 residency_wraps_removed;
+static int residency_rt_added;
+static u64 residency_rt_removed;
 static int residency_recent_added;
 static u64 residency_recent_removed;
 static NSString *const WRAP_LABEL = @"wrap";
@@ -840,10 +845,40 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+static void make_resident_rt(id<MTLAllocation> allocation)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_rt) {
+        [residency_rt addAllocation:allocation];
+        residency_rt_added = 1;
+    } else if (residency_recent) {
+        [residency_recent addAllocation:allocation];
+        residency_recent_added = 1;
+    } else if (residency) {
+        [residency addAllocation:allocation];
+        residency_added = 1;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void commit_residency_rt(void)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_rt && (residency_rt_added || residency_rt_removed >= 64)) {
+        [residency_rt commit];
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
 static void unmake_resident(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
-    if (residency_recent && [residency_recent containsAllocation:allocation]) {
+    if (residency_rt && [residency_rt containsAllocation:allocation]) {
+        [residency_rt removeAllocation:allocation];
+        residency_rt_removed++;
+    } else if (residency_recent && [residency_recent containsAllocation:allocation]) {
         [residency_recent removeAllocation:allocation];
         residency_recent_removed++;
     } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
@@ -943,7 +978,7 @@ static void maintain_residency_on_present(u64 frame)
         residency_removed = 0;
         n++;
     }
-    if (residency_recent && residency_recent.allocationCount >= 512 && (frame & 511) == 0) {
+    if (residency_recent && residency_recent.allocationCount >= 128 && (frame & 63) == 0) {
         NSArray<id<MTLAllocation>> *all = residency_recent.allAllocations;
         if (all.count > 0) {
             for (id<MTLAllocation> al in all) [residency_wraps addAllocation:al];
@@ -1027,14 +1062,20 @@ static NTSTATUS init(void *p)
             rdr.label = @"macbox_recent";
             rdr.initialCapacity = 256;
             residency_recent = [device newResidencySetWithDescriptor:rdr error:&e];
+            MTLResidencySetDescriptor *rdrt = [MTLResidencySetDescriptor new];
+            rdrt.label = @"macbox_rt";
+            rdrt.initialCapacity = 2048;
+            residency_rt = [device newResidencySetWithDescriptor:rdrt error:&e];
             if (residency && residency_wraps && residency_recent) {
                 [residency requestResidency];
                 [residency_wraps requestResidency];
                 [residency_recent requestResidency];
+                if (residency_rt) [residency_rt requestResidency];
                 if (!per_cb_residency) {
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
+                    if (residency_rt) [queue addResidencySet:residency_rt];
                 }
             }
             init_cache(a->cache);
@@ -4254,11 +4295,38 @@ static NTSTATUS submit(void *p)
         static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger) = NULL;
         static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize) = NULL;
         static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize) = NULL;
+        static Class r_imp_cls = Nil;
+        static SEL sel_r_pipe, sel_r_dstate, sel_r_vboff, sel_r_fboff, sel_r_mboff, sel_r_oboff;
+        static SEL sel_r_draw, sel_r_idraw, sel_r_mesh, sel_r_ind_draw, sel_r_ind_idraw, sel_r_ind_mesh;
+        static void (*fn_r_pipe)(id, SEL, id<MTLRenderPipelineState>) = NULL;
+        static void (*fn_r_dstate)(id, SEL, id<MTLDepthStencilState>) = NULL;
+        static void (*fn_r_vboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_fboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_mboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_oboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_draw)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_idraw)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger) = NULL;
+        static void (*fn_r_mesh)(id, SEL, MTLSize, MTLSize, MTLSize) = NULL;
+        static void (*fn_r_ind_draw)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) = NULL;
+        static void (*fn_r_ind_idraw)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) = NULL;
+        static void (*fn_r_ind_mesh)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = NULL;
         if (!sel_c_pipe) {
             sel_c_pipe = @selector(setComputePipelineState:);
             sel_c_boff = @selector(setBufferOffset:atIndex:);
             sel_c_disp = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
             sel_c_idisp = @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:);
+            sel_r_pipe = @selector(setRenderPipelineState:);
+            sel_r_dstate = @selector(setDepthStencilState:);
+            sel_r_vboff = @selector(setVertexBufferOffset:atIndex:);
+            sel_r_fboff = @selector(setFragmentBufferOffset:atIndex:);
+            sel_r_mboff = @selector(setMeshBufferOffset:atIndex:);
+            sel_r_oboff = @selector(setObjectBufferOffset:atIndex:);
+            sel_r_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
+            sel_r_idraw = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:);
+            sel_r_mesh = @selector(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+            sel_r_ind_draw = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
+            sel_r_ind_idraw = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
+            sel_r_ind_mesh = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
         }
 #define GPROF_TAG(bit) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].flags |= (uint16_t)(bit); } while (0)
 #define GPROF_CPIPE(h) do { if (gprof_cur >= 0 && (h)) { \
@@ -4665,29 +4733,20 @@ static NTSTATUS submit(void *p)
                 }
                 if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
                     MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
-                    SEL sel = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
-                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) =
-                        (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        fn(render, sel, prim, scratch, (NSUInteger)(off + 20 * r));
+                        fn_r_ind_draw(render, sel_r_ind_draw, prim, scratch, (NSUInteger)(off + 20 * r));
                 } else if (o[0] == 1) {
                     MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
                     MTLIndexType itype = o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
                     __unsafe_unretained id<MTLBuffer> ibuf = OBJ(o[10]);
                     NSUInteger ioff = (NSUInteger)o[11];
-                    SEL sel = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
-                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) =
-                        (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        fn(render, sel, prim, itype, ibuf, ioff, scratch, (NSUInteger)(off + 20 * r));
+                        fn_r_ind_idraw(render, sel_r_ind_idraw, prim, itype, ibuf, ioff, scratch, (NSUInteger)(off + 20 * r));
                 } else {
                     MTLSize obj_tg = MTLSizeMake(1, 1, 1);
                     MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
-                    SEL sel = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
-                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) =
-                        (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        fn(render, sel, scratch, (NSUInteger)(off + 20 * r), obj_tg, mesh_tg);
+                        fn_r_ind_mesh(render, sel_r_ind_mesh, scratch, (NSUInteger)(off + 20 * r), obj_tg, mesh_tg);
                 }
                 rect_expanded_next = 0;
                 break;
@@ -5128,6 +5187,21 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (__builtin_expect(!fn_r_pipe || object_getClass(render) != r_imp_cls, 0)) {
+                    r_imp_cls = object_getClass(render);
+                    fn_r_pipe = (void (*)(id, SEL, id<MTLRenderPipelineState>))[(id)render methodForSelector:sel_r_pipe];
+                    fn_r_dstate = (void (*)(id, SEL, id<MTLDepthStencilState>))[(id)render methodForSelector:sel_r_dstate];
+                    fn_r_vboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_vboff];
+                    fn_r_fboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_fboff];
+                    fn_r_mboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_mboff];
+                    fn_r_oboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_oboff];
+                    fn_r_draw = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_draw];
+                    fn_r_idraw = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger))[(id)render methodForSelector:sel_r_idraw];
+                    fn_r_mesh = (void (*)(id, SEL, MTLSize, MTLSize, MTLSize))[(id)render methodForSelector:sel_r_mesh];
+                    fn_r_ind_draw = (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel_r_ind_draw];
+                    fn_r_ind_idraw = (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel_r_ind_idraw];
+                    fn_r_ind_mesh = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel_r_ind_mesh];
+                }
                 st_renc++;
                 cb_encoded = 1;
                 RESET_RENDER_CACHE();
@@ -5210,8 +5284,8 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
-                if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
+                if (cur_rpipe != o[0]) { fn_r_pipe(render, sel_r_pipe, OBJ(o[0])); cur_rpipe = o[0]; }
+                if (cur_rdstate != o[1]) { fn_r_dstate(render, sel_r_dstate, o[1] ? OBJ(o[1]) : default_depth); cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
                 if (len != 8 || !render) { ok = 0; break; }
@@ -5290,7 +5364,7 @@ static NTSTATUS submit(void *p)
                     if (o[4] && cur_rh[0][1] != o[4]) { [render setVertexBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[0][1] = o[4]; }
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
-                        else [render setVertexBufferOffset:toff atIndex:2];
+                        else fn_r_vboff(render, sel_r_vboff, toff, 2);
                     } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
                     break;
                 case 1:
@@ -5298,7 +5372,7 @@ static NTSTATUS submit(void *p)
                     if (o[4] && cur_rh[1][1] != o[4]) { [render setFragmentBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[1][1] = o[4]; }
                     if (use_tlab) {
                         if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
-                        else [render setFragmentBufferOffset:toff atIndex:2];
+                        else fn_r_fboff(render, sel_r_fboff, toff, 2);
                     } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
                     break;
                 case 2:
@@ -5306,7 +5380,7 @@ static NTSTATUS submit(void *p)
                     if (o[4] && cur_rh[2][1] != o[4]) { [render setMeshBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[2][1] = o[4]; }
                     if (use_tlab) {
                         if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
-                        else [render setMeshBufferOffset:toff atIndex:2];
+                        else fn_r_mboff(render, sel_r_mboff, toff, 2);
                     } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
                     break;
                 case 3:
@@ -5314,7 +5388,7 @@ static NTSTATUS submit(void *p)
                     if (o[4] && cur_rh[3][1] != o[4]) { [render setObjectBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[3][1] = o[4]; }
                     if (use_tlab) {
                         if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
-                        else [render setObjectBufferOffset:toff atIndex:2];
+                        else fn_r_oboff(render, sel_r_oboff, toff, 2);
                     } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
                     break;
                 default:
@@ -5326,16 +5400,15 @@ static NTSTATUS submit(void *p)
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
                 st_draw++;
-                [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
+                fn_r_draw(render, sel_r_draw, (MTLPrimitiveType)o[0], o[1], o[2], o[3], o[4]);
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
                 st_draw++;
-                [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
-                                    indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                                  indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
-                                instanceCount:o[5] baseVertex:(NSInteger)o[6] baseInstance:o[7]];
+                fn_r_idraw(render, sel_r_idraw, (MTLPrimitiveType)o[0], o[1],
+                           o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16,
+                           OBJ(o[3]), o[4], o[5], (NSInteger)o[6], o[7]);
                 break;
             case K_UPLOAD:
                 if (len != 14) { ok = 0; break; }
@@ -5403,18 +5476,16 @@ static NTSTATUS submit(void *p)
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 1;
                 st_mesh++;
-                [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
-                 threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
-                   threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+                fn_r_mesh(render, sel_r_mesh, MTLSizeMake((count + vertices - 1) / vertices, instances, 1),
+                          MTLSizeMake(vertices, 1, 1), MTLSizeMake(prims, 1, 1));
                 break;
             }
             case K_DRAW_MESH:
                 if (len != 7 || !render) { ok = 0; break; }
                 render_dirty = 1;
                 st_mesh++;
-                [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
-                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-                   threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
+                fn_r_mesh(render, sel_r_mesh, MTLSizeMake(o[0], o[1], o[2]),
+                          MTLSizeMake(1, 1, 1), MTLSizeMake(o[3], o[4], o[5]));
                 break;
             case K_SYNC_DEPTH: {
                 if (len != 6) { ok = 0; break; }
@@ -7170,9 +7241,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
-    if (flags & 2) usage |= MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild;
-    desc.usage = usage;
+    desc.usage = (flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
     return desc;
 }
 
@@ -7244,7 +7313,7 @@ static NTSTATUS rt_build(void *p)
                 inst_desc.instanceDescriptorBuffer = OBJ(a->instance_buf);
                 inst_desc.instanceDescriptorBufferOffset = (NSUInteger)a->instance_offset;
             }
-            inst_desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+            inst_desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
             if (a->blas_count > 0 && a->blas_handles_ptr) {
                 const u64 *bh = (const u64 *)(uintptr_t)a->blas_handles_ptr;
                 NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:(NSUInteger)a->blas_count];
@@ -7254,8 +7323,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild
-                | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7276,7 +7344,7 @@ static NTSTATUS rt_build(void *p)
         } else {
             as = [device newAccelerationStructureWithSize:(NSUInteger)need];
             if (!as) return 0;
-            make_resident(as);
+            make_resident_rt(as);
             a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
             a->gpu_resource_id = as.gpuResourceID._impl;
             a->as_size = need;
@@ -7290,17 +7358,23 @@ static NTSTATUS rt_build(void *p)
             u64 *words = (u64 *)hdr.contents;
             words[0] = as.gpuResourceID._impl;
             words[1] = 0; // addressOfInstanceContributions
-            make_resident(hdr);
+            make_resident_rt(hdr);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL, NULL);
+            commit_residency_rt();
         }
 
         if (!rt_queue) {
             pthread_mutex_lock(&submit_lock);
-            if (!rt_queue) rt_queue = [device newCommandQueue];
+            if (!rt_queue) {
+                rt_queue = [device newCommandQueue];
+                if (rt_queue && residency_rt) [rt_queue addResidencySet:residency_rt];
+                if (rt_queue && residency) [rt_queue addResidencySet:residency];
+                if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
+                if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
+            }
             if (!rt_event) rt_event = [device newEvent];
             pthread_mutex_unlock(&submit_lock);
         }
@@ -7348,6 +7422,198 @@ static NTSTATUS rt_build(void *p)
     return 0;
 }
 
+// Fast Unix-side SIGSEGV/SIGBUS + direct mprotect write-watch path.
+// Bypasses Wine's Win64 CONTEXT / KiUserExceptionDispatcher / VEH / VirtualProtect
+// round-trip on guarded 64 KiB pages while chaining all other faults to Wine.
+#define WATCH_L1_LEN (1u << 16)
+#define WATCH_L2_WORDS 1024u
+#define WATCH_RING_LEN (1u << 17)
+#define WATCH_RING_MASK (WATCH_RING_LEN - 1u)
+
+static _Atomic(atomic_uint_fast64_t *) watch_l1[WATCH_L1_LEN];
+static _Atomic(atomic_uint_fast64_t *) watch_opened_l1[WATCH_L1_LEN];
+static atomic_uint_fast64_t watch_dirty_ring[WATCH_RING_LEN];
+static atomic_uint_fast64_t watch_dirty_tail;
+static atomic_uint_fast64_t watch_unix_faults;
+static os_unfair_lock watch_alloc_lock = OS_UNFAIR_LOCK_INIT;
+static int watch_installed = 0;
+static struct sigaction watch_prev_segv;
+static struct sigaction watch_prev_bus;
+
+static atomic_uint_fast64_t *watch_get_or_alloc(_Atomic(atomic_uint_fast64_t *) *table, u64 l1_idx)
+{
+    if (l1_idx >= WATCH_L1_LEN) return NULL;
+    atomic_uint_fast64_t *p = atomic_load_explicit(&table[l1_idx], memory_order_acquire);
+    if (__builtin_expect(p != NULL, 1)) return p;
+    os_unfair_lock_lock(&watch_alloc_lock);
+    p = atomic_load_explicit(&table[l1_idx], memory_order_relaxed);
+    if (!p) {
+        p = (atomic_uint_fast64_t *)calloc(WATCH_L2_WORDS, sizeof(atomic_uint_fast64_t));
+        if (p) atomic_store_explicit(&table[l1_idx], p, memory_order_release);
+    }
+    os_unfair_lock_unlock(&watch_alloc_lock);
+    return p;
+}
+
+static inline void watch_chain_prev(int sig, siginfo_t *si, void *uctx)
+{
+    struct sigaction *prev = (sig == SIGBUS) ? &watch_prev_bus : &watch_prev_segv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, si, uctx);
+    } else if (prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+        prev->sa_handler(sig);
+    } else {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+
+static void watch_unix_sig_handler(int sig, siginfo_t *si, void *uctx)
+{
+    if (!si || !si->si_addr) {
+        watch_chain_prev(sig, si, uctx);
+        return;
+    }
+    uintptr_t addr = (uintptr_t)si->si_addr;
+    u64 page = (u64)(addr >> 16);
+    u64 l1_idx = page >> 16;
+    if (l1_idx < WATCH_L1_LEN) {
+        atomic_uint_fast64_t *l2 = atomic_load_explicit(&watch_l1[l1_idx], memory_order_acquire);
+        if (l2) {
+            u64 widx = (page >> 6) & (WATCH_L2_WORDS - 1u);
+            u64 mask = 1ull << (page & 63u);
+            u64 old = atomic_fetch_and_explicit(&l2[widx], ~mask, memory_order_acq_rel);
+            if (old & mask) {
+                atomic_uint_fast64_t *ol2 = atomic_load_explicit(&watch_opened_l1[l1_idx], memory_order_acquire);
+                if (ol2) atomic_fetch_or_explicit(&ol2[widx], mask, memory_order_release);
+                u64 slot = atomic_fetch_add_explicit(&watch_dirty_tail, 1, memory_order_acq_rel);
+                atomic_store_explicit(&watch_dirty_ring[slot & WATCH_RING_MASK], page, memory_order_release);
+                mprotect((void *)(uintptr_t)(page << 16), 65536, PROT_READ | PROT_WRITE);
+                atomic_fetch_add_explicit(&watch_unix_faults, 1, memory_order_relaxed);
+                return;
+            }
+        }
+        atomic_uint_fast64_t *ol2 = atomic_load_explicit(&watch_opened_l1[l1_idx], memory_order_acquire);
+        if (ol2) {
+            u64 widx = (page >> 6) & (WATCH_L2_WORDS - 1u);
+            u64 mask = 1ull << (page & 63u);
+            if (atomic_load_explicit(&ol2[widx], memory_order_acquire) & mask) {
+                if (mprotect((void *)(uintptr_t)(page << 16), 65536, PROT_READ | PROT_WRITE) == 0) {
+                    return;
+                }
+                atomic_fetch_and_explicit(&ol2[widx], ~mask, memory_order_release);
+            }
+        }
+    }
+    watch_chain_prev(sig, si, uctx);
+}
+
+struct watch_op_args {
+    u64 op;         // 0 = init, 1 = protect_ro, 2 = protect_rw
+    u64 from;       // 64 KiB page index start
+    u64 to;         // 64 KiB page index end (exclusive)
+    u64 ring_ptr;   // out (op=0)
+    u64 tail_ptr;   // out (op=0)
+    u64 faults_ptr; // out (op=0)
+    u64 ok;         // out
+};
+
+static NTSTATUS watch_op(void *p)
+{
+    struct watch_op_args *a = p;
+    a->ok = 0;
+    if (a->op == 0) {
+        const char *env = getenv("MACBOX_UNIX_WATCH");
+        if (env && strcmp(env, "0") == 0) return 0;
+        os_unfair_lock_lock(&watch_alloc_lock);
+        if (!watch_installed) {
+            struct sigaction cur_segv, cur_bus;
+            memset(&cur_segv, 0, sizeof(cur_segv));
+            memset(&cur_bus, 0, sizeof(cur_bus));
+            sigaction(SIGSEGV, NULL, &cur_segv);
+            sigaction(SIGBUS, NULL, &cur_bus);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = watch_unix_sig_handler;
+            sa.sa_flags = SA_SIGINFO | (cur_segv.sa_flags & SA_ONSTACK);
+            sigemptyset(&sa.sa_mask);
+            if (sigaction(SIGSEGV, &sa, &watch_prev_segv) == 0) {
+                sa.sa_flags = SA_SIGINFO | (cur_bus.sa_flags & SA_ONSTACK);
+                sigaction(SIGBUS, &sa, &watch_prev_bus);
+                watch_installed = 1;
+            }
+        }
+        os_unfair_lock_unlock(&watch_alloc_lock);
+        if (!watch_installed) return 0;
+        a->ring_ptr = (u64)(uintptr_t)watch_dirty_ring;
+        a->tail_ptr = (u64)(uintptr_t)&watch_dirty_tail;
+        a->faults_ptr = (u64)(uintptr_t)&watch_unix_faults;
+        a->ok = 1;
+        return 0;
+    }
+    if (!watch_installed || a->from >= a->to) return 0;
+    if (a->op == 1) {
+        // Protect RO: arm bitmap BEFORE mprotect(PROT_READ) so no fault arrives unguarded.
+        for (u64 pg = a->from; pg < a->to; pg++) {
+            u64 l1_idx = pg >> 16;
+            atomic_uint_fast64_t *l2 = watch_get_or_alloc(watch_l1, l1_idx);
+            atomic_uint_fast64_t *ol2 = watch_get_or_alloc(watch_opened_l1, l1_idx);
+            if (!l2 || !ol2) return 0;
+            u64 widx = (pg >> 6) & (WATCH_L2_WORDS - 1u);
+            u64 mask = 1ull << (pg & 63u);
+            atomic_fetch_and_explicit(&ol2[widx], ~mask, memory_order_release);
+            atomic_fetch_or_explicit(&l2[widx], mask, memory_order_release);
+        }
+        size_t bytes = (size_t)((a->to - a->from) << 16);
+        if (mprotect((void *)(uintptr_t)(a->from << 16), bytes, PROT_READ) == 0) {
+            a->ok = 1;
+            return 0;
+        }
+        // Failed (e.g. unmapped page in run): disarm bits and restore RW on partial run.
+        for (u64 pg = a->from; pg < a->to; pg++) {
+            u64 l1_idx = pg >> 16;
+            atomic_uint_fast64_t *l2 = atomic_load_explicit(&watch_l1[l1_idx], memory_order_acquire);
+            if (l2) {
+                u64 widx = (pg >> 6) & (WATCH_L2_WORDS - 1u);
+                u64 mask = 1ull << (pg & 63u);
+                atomic_fetch_and_explicit(&l2[widx], ~mask, memory_order_release);
+            }
+        }
+        if (a->to - a->from > 1) {
+            for (u64 pg = a->from; pg < a->to; pg++) {
+                mprotect((void *)(uintptr_t)(pg << 16), 65536, PROT_READ | PROT_WRITE);
+            }
+        }
+        return 0;
+    }
+    if (a->op == 2) {
+        // Protect RW: mark opened, clear guarded, mprotect(RW), then clear opened.
+        for (u64 pg = a->from; pg < a->to; pg++) {
+            u64 l1_idx = pg >> 16;
+            atomic_uint_fast64_t *ol2 = atomic_load_explicit(&watch_opened_l1[l1_idx], memory_order_acquire);
+            atomic_uint_fast64_t *l2 = atomic_load_explicit(&watch_l1[l1_idx], memory_order_acquire);
+            u64 widx = (pg >> 6) & (WATCH_L2_WORDS - 1u);
+            u64 mask = 1ull << (pg & 63u);
+            if (ol2) atomic_fetch_or_explicit(&ol2[widx], mask, memory_order_release);
+            if (l2) atomic_fetch_and_explicit(&l2[widx], ~mask, memory_order_release);
+        }
+        size_t bytes = (size_t)((a->to - a->from) << 16);
+        int rc = mprotect((void *)(uintptr_t)(a->from << 16), bytes, PROT_READ | PROT_WRITE);
+        for (u64 pg = a->from; pg < a->to; pg++) {
+            u64 l1_idx = pg >> 16;
+            atomic_uint_fast64_t *ol2 = atomic_load_explicit(&watch_opened_l1[l1_idx], memory_order_acquire);
+            if (ol2) {
+                u64 widx = (pg >> 6) & (WATCH_L2_WORDS - 1u);
+                u64 mask = 1ull << (pg & 63u);
+                atomic_fetch_and_explicit(&ol2[widx], ~mask, memory_order_release);
+            }
+        }
+        a->ok = (rc == 0) ? 1 : 0;
+        return 0;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7371,6 +7637,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     poll_gamepad,
     rt_prebuild,
     rt_build,
+    watch_op,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null
