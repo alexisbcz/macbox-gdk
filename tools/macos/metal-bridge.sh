@@ -193,6 +193,7 @@ static BOOL external_cache_path(NSString *path)
 }
 
 static uint64_t ir_compat_flags(void);
+static uint64_t ir_key_flags(void);
 
 // `raw`: the cache folder the caller found in its environment (empty: none).
 static int is_transient_compiler_error(NSError *error);
@@ -210,7 +211,7 @@ static void init_cache(const char *raw)
     buf[o] = 0;
     if (raw[i] || buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_key_flags()];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -2540,6 +2541,25 @@ static int fast_ir_mode(void)
     return mode;
 }
 
+// `MACBOX_METAL_IR_<name>=0|1`: -1 when unset.
+static int ir_switch(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0]) ? (atoi(v) != 0) : -1;
+}
+
+// Whether converted views are globally coherent (`MACBOX_METAL_IR_COHERENT`,
+// default: on unless FAST_IR=2).
+static int ir_coherent(void)
+{
+    static int on = -2;
+    if (on == -2) {
+        on = ir_switch("MACBOX_METAL_IR_COHERENT");
+        if (on < 0) on = fast_ir_mode() == 2 ? 0 : 1;
+    }
+    return on;
+}
+
 static uint64_t ir_compat_flags(void)
 {
     int family = gpu_family;
@@ -2561,7 +2581,18 @@ static uint64_t ir_compat_flags(void)
         flags &= ~(uint64_t)(1 | 32);
     }
     if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    // `MACBOX_METAL_IR_BOUNDS=0|1`: drop or keep hardware bounds checks.
+    static int bounds = -2;
+    if (bounds == -2) bounds = ir_switch("MACBOX_METAL_IR_BOUNDS");
+    if (bounds == 0) flags &= ~(uint64_t)1;
+    else if (bounds == 1) flags |= 1;
     return flags;
+}
+
+// The compat flags plus settings outside them, for cache keys.
+static uint64_t ir_key_flags(void)
+{
+    return ir_compat_flags() | (ir_coherent() ? 0 : (1ull << 40));
 }
 
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
@@ -2576,7 +2607,7 @@ static void configure(IRCompiler *compiler)
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, ir_coherent());
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast == 2 ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
@@ -2623,7 +2654,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_key_flags();
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {

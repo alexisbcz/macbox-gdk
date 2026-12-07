@@ -82,10 +82,25 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Interpretation:** Moving the work off the title thread did not raise throughput. The title waits on GPU completion many times per frame (E002 found a 16 ms median per wait), so its own per-frame work plus each completion round trip set the pace. A second thread adds a hop to every round trip. The same configuration has already spanned 6.2–9.9 FPS across single runs (E004, E005b, E003b), so one run cannot rule out a small effect either way.
 - **Decision:** Keep the switch opt-in and off. Before the next batch run, lower run-to-run variance: use longer fixed windows (60 s after a fixed delay from the first heavy summary) and ABBA order, as BENCHMARK.md requires. The next code target is the critical path itself: the cost of each fence round trip (submission → GPU done → title wake), not where the sync runs.
 
-## Batch 2 (coded, not yet run in game)
+## Batch 2 (run in E009)
 
 - View-cache misses now report why the built view could not be cached (`uncached=[...]` in `cpu breakdown`).
 - `MACBOX_HOT_RECHECK=<takes>` tunes how long a hot page stays unguarded (default 180, unchanged).
+
+## E009 — Batch 2 and 3 counters, default switches
+
+- **Build:** `78b8837` (batch 2 counters, plus completion-thread, queue-lock and fence-wait timings in the stats line: `lock_wait`, `comp_lock`, `comp_rounds`, `comp_pay`, `fence_ev`, `fence_polls`). E006 settings. Local log `macbox-performance/e009/launch.log`.
+- **Result:** Heavy-scene median **23.5 FPS** (min 11.8, max 24.4), with 41 ms of GPU time per 42 ms frame. The submit worker was idle 31 ms per frame and sync took 9.8 ms. Per-frame work matches E006 (34 sync calls, about 7,400 misses, about 85k wraps, same pipeline counts), so this is the same scene. Earlier runs at 6–10 FPS spent 17–20 ms per frame on the same sync work. That points to machine contention during those runs, not a code effect. Nothing heavy was running alongside this one; the game used about 7 cores.
+- **Fence round trip ruled out:** `fence_ev=0`, 3 `GetCompletedValue` polls per frame, `lock_wait=0`, `comp_lock=0.04ms`. The title neither waits on fence events nor spins on fences.
+- **Miss reasons:** 6,888 of 7,435 misses per frame (93%) are typed buffer views, which the view cache refused. Then come 163 for kind and 22 with no view. Miss CPU is 11.2 ms per frame.
+- **Write faults:** About 205 per frame, with 2.8 ms of protection calls and 0.8 ms of guard-lock waits.
+- **Decision:** At this run's speed the GPU is the limit. Next: (1) cache typed buffer views; (2) cut GPU time. Merge `srt54558/main`, which adds hardware RayQuery and skips the title's software BVH build, and measure it.
+
+## Batch 3 (run in E010)
+
+- Merged `srt54558/main` at `4cfa0af` (16 RT commits): `MACBOX_METAL_HW_RT=1` mirrors the title's BLAS/TLAS builds into Metal acceleration structures. `MACBOX_METAL_HW_RT_SHADERS=1` lowers its RayQuery sites to Metal ray queries and skips the software BVH builder's dispatches. Both are opt-in.
+- `MACBOX_VIEW_CACHE_TYPED=1`: typed buffer views enter the view cache as a `Weak<TypedView>`. A hit refreshes `last_used` and gives the slot its strong reference back, so `evict_unused_typed` still sees live views. A view evicted in the meantime is a miss.
+- All 89 synthetic Metal tests pass with the switch both off and on.
 
 ## Entry format
 

@@ -15,11 +15,11 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: none running. Batch 2 is coded (miss-reason counters, `MACBOX_HOT_RECHECK`) and awaits one game run
-- Base and working commits: `macbox-perf-srt` at `17dc555` (worktree `/Users/alex/game/macbox-host`)
-- Current process and log: game stopped after E008
-- Last verified result: E008: the front thread is stable but not faster (6.34 FPS against 9.2–9.9 for the control and best runs). The best measured configuration remains E003b, the fork with a 256 px texture cap, at 9.86 FPS median in the heavy scene against the 3.39 baseline
-- Next concrete action: (1) add round-trip timing from fence Signal to title wake to the submit trace; (2) one batched game run with the batch 2 counters, using a fixed 60 s window and an ABBA control; (3) cache the dominant uncacheable view kind if the counters show one
+- Active experiment and phase: E010 running (batch 3: `MACBOX_VIEW_CACHE_TYPED=1`, `MACBOX_METAL_HW_RT=1`, `MACBOX_METAL_HW_RT_SHADERS=1`)
+- Base and working commits: `macbox-perf-srt` at `80817e7`, which merges `srt54558/main` `4cfa0af` (worktree `/Users/alex/game/macbox-host`)
+- Current process and log: E010, `macbox-performance/e010/launch.log`
+- Last verified result: E009: 23.5 FPS median in the heavy scene with default switches, GPU-bound (41 ms of GPU per 42 ms frame). Earlier 6–10 FPS runs most likely ran under machine contention. The fence round trip is ruled out; 93% of view-cache misses were typed buffer views
+- Next concrete action: compare E010 with an E009-settings control run (ABBA). If GPU time drops with HW RT and the image is correct, adopt it. Then profile GPU buckets (`MACBOX_METAL_STATS=2`) to find the largest GPU cost
 - Working rule from the operator: batch code changes and validate with workspace and synthetic tests, then run the game once per batch rather than once per change
 - Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
 - Pending checks, local commits or push: none
