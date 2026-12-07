@@ -1715,7 +1715,6 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
 }
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-    #[cfg(windows)]
     if crate::metal::on() {
         static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
