@@ -417,7 +417,12 @@ fn pump(s: &mut State) -> u32 {
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
+        let mut cur_lane = lane;
         for (segment, need_barrier) in items {
+            if gpu_profile_on() && u64::from(segment.lane()) != cur_lane {
+                cur_lane = u64::from(segment.lane());
+                batch_words.extend_from_slice(&super::Stream::tag_words(cur_lane));
+            }
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
@@ -594,12 +599,15 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 
 /// [`execute`]'s work once its segments are taken (on the title's thread, or
 /// on the front thread with `MACBOX_METAL_FRONT_THREAD=1`).
-fn execute_segments(queue: This, segments: Vec<SubmittedSegment>) {
+fn execute_segments(queue: This, mut segments: Vec<SubmittedSegment>) {
     workers();
     let timed = stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         let k = crate::queue::queue_kind(queue) as usize;
+        if gpu_profile_on() {
+            segments = segments.into_iter().map(|s| s.with_lane(k as u8)).collect();
+        }
         EXEC_BY_KIND[k.min(3)].fetch_add(1, Ordering::Relaxed);
         EXEC_SEGS_BY_KIND[k.min(3)].fetch_add(segments.len() as u64, Ordering::Relaxed);
         let words: usize = segments.iter().map(|s| s.stream.words().len()).sum();

@@ -817,12 +817,22 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
 /// RAII guard for a `Segment` handed to the Metal submission queue: keeps
 /// `Segment::in_flight > 0` until the GPU completes the submission so
 /// [`release_buried_segment_pins`] never unpins handles in use by the GPU.
-pub(crate) struct SubmittedSegment(Arc<Segment>);
+pub(crate) struct SubmittedSegment(Arc<Segment>, u8);
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self(segment)
+        Self(segment, 0)
+    }
+
+    /// The D3D12 queue type it was submitted to (for the GPU profile's lanes).
+    pub(crate) fn with_lane(mut self, lane: u8) -> Self {
+        self.1 = lane;
+        self
+    }
+
+    pub(crate) fn lane(&self) -> u8 {
+        self.1
     }
 }
 
