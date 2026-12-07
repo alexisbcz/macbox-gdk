@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use super::bridge::{Call, RtBuildArgs, RtGeomDesc, RtPrebuildArgs};
 use super::{Handle, Metal};
 
-/// `MTLAccelerationStructureUserIDInstanceDescriptor` (68 bytes).
+/// `MTLAccelerationStructureInstanceDescriptor` (64 bytes, Metal default layout).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MetalInstanceDesc {
@@ -20,18 +20,16 @@ pub(crate) struct MetalInstanceDesc {
     pub(crate) mask: u32,
     pub(crate) intersection_function_table_offset: u32,
     pub(crate) acceleration_structure_index: u32,
-    pub(crate) user_id: u32,
 }
 
 impl MetalInstanceDesc {
     /// Converts a row-major D3D12 3×4 transform (`[[f32; 4]; 3]`) into Metal's
-    /// column-major `MTLPackedFloat4x3` layout with 24-bit `InstanceID`.
+    /// column-major `MTLPackedFloat4x3` layout.
     pub(crate) fn from_d3d12_row_major(
         m: [[f32; 4]; 3],
         mask: u8,
         blas_index: u32,
-        d3d12_flags: u32,
-        user_id: u32,
+        opaque: bool,
     ) -> Self {
         Self {
             transform: [
@@ -40,13 +38,11 @@ impl MetalInstanceDesc {
                 [m[0][2], m[1][2], m[2][2]],
                 [m[0][3], m[1][3], m[2][3]],
             ],
-            // D3D12 instance flags bits 0..3 match Metal MTLAccelerationStructureInstanceOptions:
-            // bit 0: DisableTriangleCulling, bit 1: FrontFacingCCW, bit 2: Opaque, bit 3: NonOpaque.
-            options: d3d12_flags & 0xF,
+            // MTLAccelerationStructureInstanceOptionOpaque = 4
+            options: if opaque { 4 } else { 0 },
             mask: u32::from(mask),
             intersection_function_table_offset: 0,
             acceleration_structure_index: blas_index,
-            user_id: user_id & 0x00FF_FFFF,
         }
     }
 }
@@ -127,7 +123,7 @@ pub(crate) fn null_tlas_header_va() -> Option<u64> {
         if !m.supports_raytracing() {
             return None;
         }
-        let ibuf = m.new_buffer(128)?;
+        let ibuf = m.new_buffer(64)?;
         let tlas = m.rt_build_tlas(ibuf.handle, 0, 0, &[], true, false)?;
         let va = tlas.header_gpu_va;
         // Keep `tlas` + `ibuf` alive for process lifetime.
@@ -308,8 +304,8 @@ mod tests {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ];
-        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4, 0);
-        let ibuf = m.new_buffer(128).expect("instance buffer");
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, true);
+        let ibuf = m.new_buffer(64).expect("instance buffer");
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&raw const inst).cast::<u8>(),
@@ -370,8 +366,8 @@ mod tests {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ];
-        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4, 0);
-        let ibuf = m.new_buffer(128).expect("instance buffer");
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, true);
+        let ibuf = m.new_buffer(64).expect("instance buffer");
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&raw const inst).cast::<u8>(),

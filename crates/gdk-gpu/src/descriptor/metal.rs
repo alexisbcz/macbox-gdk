@@ -895,9 +895,9 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 8_192 {
+        let (changed, scanned) = if slots_n >= 32_768 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
+            let workers = rayon::current_num_threads().clamp(1, 4);
             let parts: Vec<(Vec<(u32, u64)>, u64)> = if ranges.len() >= workers {
                 let chunk = ranges.len().div_ceil(workers);
                 ranges
@@ -906,7 +906,7 @@ impl MetalHeap {
                     .collect()
             } else {
                 // Split few large contiguous ranges into even chunks so Rayon workers stay busy.
-                let piece = (slots_n as usize).div_ceil(workers).max(1024) as u32;
+                let piece = (slots_n as usize).div_ceil(workers).max(2048) as u32;
                 let mut sub: Vec<(u32, u32)> = Vec::with_capacity(workers * 2);
                 for &(mut a, b) in ranges {
                     let b = b.min(self.count);
@@ -938,10 +938,10 @@ impl MetalHeap {
             return;
         }
         let t0 = timed.then(std::time::Instant::now);
-        if changed.len() >= 256 {
+        if changed.len() >= 512 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
-            let target = changed.len().div_ceil(workers).max(64);
+            let workers = rayon::current_num_threads().clamp(1, 4);
+            let target = changed.len().div_ceil(workers).max(128);
             let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
             let mut pos = 0usize;
             while pos < changed.len() {
@@ -1055,12 +1055,11 @@ impl MetalHeap {
         {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let mut noted: Vec<(u64, u32)> = Vec::with_capacity(changed.len().min(512));
-            let mut stripe_live: Vec<(u32, u64, u32, u32)> = Vec::with_capacity(64);
-            let mut batch_keys: Vec<(u32, u32)> = Vec::with_capacity(64);
+            let mut noted: Vec<(u64, u32)> = Vec::new();
+            let mut stripe_live: Vec<(u32, u64, u32, u32)> = Vec::new();
+            let mut batch_keys: Vec<(u32, u32)> = Vec::new();
             let mut cache_inserts: Vec<(u32, CachedMetalView)> = Vec::new();
             let mut placed_inserts: Vec<(u64, CachedMetalView)> = Vec::new();
-            let forgot_before = super::views_forgot();
             let epoch_before = crate::metal::memory::wrap_epoch();
             let mut last_chunk_wrap: (u32, u64) = (u32::MAX, 0);
             let mut pos = 0usize;
@@ -1171,6 +1170,7 @@ impl MetalHeap {
                 }
                 if !batch_keys.is_empty() {
                     let t_miss = timed.then(std::time::Instant::now);
+                    let forgot_before = super::views_forgot();
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key, i, generation), pin) in stripe_live.iter().copied().zip(pins) {
                         let (drop_item, use_item, cached) =
@@ -1190,18 +1190,18 @@ impl MetalHeap {
                             }
                         }
                     }
+                    drop(stripe);
+                    if !cache_inserts.is_empty() {
+                        insert_view_cache_batch(&mut cache_inserts, forgot_before);
+                    }
+                    if !placed_inserts.is_empty() {
+                        insert_placed_tex_cache_batch(&mut placed_inserts);
+                    }
                     if let Some(t) = t_miss {
                         super::note_metal_sync_miss_ns(t.elapsed().as_nanos() as u64);
                     }
                 }
-                drop(stripe);
                 pos = end_pos;
-            }
-            if !cache_inserts.is_empty() {
-                insert_view_cache_batch(&mut cache_inserts, forgot_before);
-            }
-            if !placed_inserts.is_empty() {
-                insert_placed_tex_cache_batch(&mut placed_inserts);
             }
             if !noted.is_empty() {
                 self.note_uses_batch(&mut noted);
@@ -2862,18 +2862,6 @@ fn typed_view(
         return Err(1);
     }
     let Some(place) = place else {
-        if !unordered && address >= 0x10000 && size <= (1 << 20) {
-            let (vm_state, vm_protect) = vm_state_at(address);
-            if vm_state == "commit" && (vm_protect & 0xFF) != 0 && (vm_protect & 0x101) == 0 {
-                let format = format::pixel(pc);
-                if format != format::mtl::INVALID {
-                    let width = size / bytes;
-                    if width > 0 {
-                        return shadow_typed_view(0, address, width * bytes, dxgi, format, width, bytes, None, meta);
-                    }
-                }
-            }
-        }
         if address >= 0x10000 && crate::unwrapped_views::note() {
             let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
             let (vm_state, vm_protect) = vm_state_at(address);

@@ -19,30 +19,6 @@ pub fn enabled() -> bool {
     })
 }
 
-/// Whether all 25 candidate-body sites are lowered as single-call opaque
-/// hardware `RayQuery` (`MACBOX_METAL_HW_RT_ALL=1`).
-pub fn all_sites_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MACBOX_METAL_HW_RT_ALL")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
-/// Whether candidate-body (`Proceed()` alpha-test) `RayQuery` substitution is
-/// enabled (`MACBOX_METAL_HW_RT_CANDIDATES=1`). Disabled by default on Apple
-/// Silicon where `metal-shaderconverter` `Proceed()` loops are slower than
-/// software BVH traversal.
-pub fn candidates_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MACBOX_METAL_HW_RT_CANDIDATES")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
@@ -306,11 +282,6 @@ impl Synthetic {
                     for &(r, _) in s.outputs {
                         add_w(Reg::V(r));
                     }
-                    if !s.loads.is_empty() {
-                        for r in self.committed_fields() {
-                            add_w(r);
-                        }
-                    }
                 }
             }
             Kind::Trace => {
@@ -476,47 +447,33 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             continue;
         }
         let (spare, cj) = if let Some(body) = &s.body {
-            if !all_sites_enabled() && !candidates_enabled() {
-                continue;
-            }
             if shared_spare + u16::from(SPARES) > 256 {
                 continue;
             }
-            if !candidates_enabled() {
-                // Single-call opaque hardware RayQuery: skips the Proceed()
-                // alpha-test callback loop while preserving all committed hit
-                // outputs and field loads.
-                (shared_spare as u8, None)
-            } else {
-                let find_inst = |off: usize| -> Option<(usize, usize)> {
-                    let bi = p
-                        .blocks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, blk)| blk.offset <= off)
-                        .max_by_key(|(_, blk)| blk.offset)
-                        .map(|(bi, _)| bi)?;
-                    let ii = p.blocks[bi]
-                        .insts
-                        .iter()
-                        .position(|ins| ins.machine.offset >= off)
-                        .unwrap_or(p.blocks[bi].insts.len());
-                    Some((bi, ii))
-                };
-                let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
-                    continue;
-                };
-                (shared_spare as u8, Some((c_pos, j_pos)))
-            }
+            let find_inst = |off: usize| -> Option<(usize, usize)> {
+                let bi = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, blk)| blk.offset <= off)
+                    .max_by_key(|(_, blk)| blk.offset)
+                    .map(|(bi, _)| bi)?;
+                let ii = p.blocks[bi]
+                    .insts
+                    .iter()
+                    .position(|ins| ins.machine.offset >= off)
+                    .unwrap_or(p.blocks[bi].insts.len());
+                Some((bi, ii))
+            };
+            let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
+                continue;
+            };
+            (shared_spare as u8, Some((c_pos, j_pos)))
         } else {
             if !s.loads.is_empty() {
-                if shared_spare + u16::from(SPARES) > 256 {
-                    continue;
-                }
-                (shared_spare as u8, None)
-            } else {
-                (0, None)
+                continue;
             }
+            (0, None)
         };
         matched.push(MatchedSite {
             ord: base_ord + idx as u32,
@@ -647,27 +604,10 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
                 blocks.append(&mut added);
                 blocks.extend(tail);
             } else {
-                // Single-call opaque hardware RayQuery (also handles body: Some
-                // sites when MACBOX_METAL_HW_RT_CANDIDATES is not enabled).
-                if !s.loads.is_empty() {
-                    let init_s = Synthetic {
-                        kind: Kind::Init,
-                        site: ms.ord,
-                        spare: ms.spare,
-                    };
-                    let b0_off = blocks[0].offset;
-                    blocks[0].insts.insert(0, init_s.make_inst(b0_off, p.wave64));
-                    for &(o, field) in s.loads {
-                        let from = field
-                            .slot()
-                            .map_or(LoadSrc::Const(0), |k| LoadSrc::Reg(ms.spare + COMMITTED_FIELDS + k));
-                        let _ = replace_load(blocks, o, from, p.wave64);
-                    }
-                }
                 let synth = Synthetic {
                     kind: Kind::Query,
                     site: ms.ord,
-                    spare: ms.spare,
+                    spare: 0,
                 };
                 blocks[ms.eb].insts = vec![synth.make_inst(s.entry, p.wave64)];
                 blocks[ms.eb].exit = Exit::Jump(ms.xb);
