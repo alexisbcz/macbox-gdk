@@ -373,8 +373,9 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
         METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
     let miss_ms = METAL_SYNC_MISS_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let wrap_stale = metal::take_wrap_check_misses() as f64 / f;
+    let [u_none, u_kind, u_partial, u_texback, u_typed, u_owner] = metal::take_uncached().map(|c| c as f64 / f);
     format!(
-        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0} miss_cpu={miss_ms:.2}ms wrap_stale={wrap_stale:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0} miss_cpu={miss_ms:.2}ms wrap_stale={wrap_stale:.0} uncached=[none={u_none:.0} kind={u_kind:.0} partial={u_partial:.0} texback={u_texback:.0} typed={u_typed:.0} owner={u_owner:.0}]) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
     )
 }
 

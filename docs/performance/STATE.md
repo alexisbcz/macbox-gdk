@@ -15,10 +15,11 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: none running; preparing a batch of host-side fixes before the next game run (operator asked for fewer, batched game tests)
-- Base and working commits: `macbox-perf-srt` in worktree `/Users/alex/game/macbox-host`; old line `macbox-perf` kept as the PR #93 control
-- Current process and log: game stopped after E007
-- Last verified result: E005b/E006: host-bound at ~9 FPS (GPU busy 40%); sync_heaps view-cache misses cost ~20 ms of worker CPU per frame; E007 rejected the wrap-epoch explanation
-- Next concrete action: code the batch, namely miss-reason counters, caching for the dominant uncacheable kind, and cheaper false-dirty texture checks in `upload_viewed` (94% of dirty texture items are unchanged). Run workspace and synthetic Metal tests, then do one matched game run against E003b
+- Active experiment and phase: none running. Batch 2 is coded (miss-reason counters, `MACBOX_HOT_RECHECK`) and awaits one game run
+- Base and working commits: `macbox-perf-srt` at `17dc555` (worktree `/Users/alex/game/macbox-host`)
+- Current process and log: game stopped after E008
+- Last verified result: E008: the front thread is stable but not faster (6.34 FPS against 9.2–9.9 for the control and best runs). The best measured configuration remains E003b, the fork with a 256 px texture cap, at 9.86 FPS median in the heavy scene against the 3.39 baseline
+- Next concrete action: (1) add round-trip timing from fence Signal to title wake to the submit trace; (2) one batched game run with the batch 2 counters, using a fixed 60 s window and an ABBA control; (3) cache the dominant uncacheable view kind if the counters show one
+- Working rule from the operator: batch code changes and validate with workspace and synthetic tests, then run the game once per batch rather than once per change
 - Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
 - Pending checks, local commits or push: none

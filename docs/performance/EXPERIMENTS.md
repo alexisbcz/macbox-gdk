@@ -75,6 +75,18 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Result (variant only, `e007/gone.log`):** The wrap check caused 84–204 of the 8,400–9,400 misses per frame. Miss CPU stayed at 22–31 ms per frame. The heavy window ran at 5.10 FPS median with a busier descriptor load (35k–41k changes per frame against 24k–29k in E006), so this window does not measure throughput.
 - **Decision:** The hypothesis is rejected. The global wrap epoch is not the main source of misses. The switch stays opt-in and is not proposed as a default. The misses are records that are new or that the cache refuses to store (texback, typed buffer views, partial coverage, no owner). The next batch counts misses by these reasons and fixes the dominant one before the next game run.
 
+## E008 — Front thread for queue operations (`MACBOX_METAL_FRONT_THREAD=1`), first batched run
+
+- **Build:** `17dc555`, E006 settings plus the switch. Workspace tests and all 88 synthetic Metal tests passed with and without it. Local log `macbox-performance/e008/front.log`.
+- **Result:** Stable through the intro (capped at 30 FPS) and 2.5 minutes of the heavy scene, with zero GPU errors and 9 skips in total. Heavy-scene median was **6.34 FPS** (min 3.57, max 9.63), with 61 ms GPU per frame. Submit-worker idle rose to 127 ms per frame. Sync (20–26 ms) and full uploads (6–11 ms) now run on the front thread.
+- **Interpretation:** Moving the work off the title thread did not raise throughput. The title waits on GPU completion many times per frame (E002 found a 16 ms median per wait), so its own per-frame work plus each completion round trip set the pace. A second thread adds a hop to every round trip. The same configuration has already spanned 6.2–9.9 FPS across single runs (E004, E005b, E003b), so one run cannot rule out a small effect either way.
+- **Decision:** Keep the switch opt-in and off. Before the next batch run, lower run-to-run variance: use longer fixed windows (60 s after a fixed delay from the first heavy summary) and ABBA order, as BENCHMARK.md requires. The next code target is the critical path itself: the cost of each fence round trip (submission → GPU done → title wake), not where the sync runs.
+
+## Batch 2 (coded, not yet run in game)
+
+- View-cache misses now report why the built view could not be cached (`uncached=[...]` in `cpu breakdown`).
+- `MACBOX_HOT_RECHECK=<takes>` tunes how long a hot page stays unguarded (default 180, unchanged).
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.

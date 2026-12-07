@@ -1620,6 +1620,21 @@ fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32
 /// Takes of an open page after which it is guarded again.
 const RECHECK: u32 = 180;
 
+/// `MACBOX_HOT_RECHECK=<takes>` (16 to 100000): takes a page stays open under
+/// `MACBOX_HOT_OPEN` before it is guarded again; [`RECHECK`] by default.
+fn recheck() -> u32 {
+    static TAKES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TAKES.get_or_init(|| {
+        match std::env::var("MACBOX_HOT_RECHECK").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(t @ 16..=100_000) => {
+                tracing::info!(takes = t, "MACBOX_HOT_RECHECK: open pages are guarded again after this many takes");
+                t
+            }
+            _ => RECHECK,
+        }
+    })
+}
+
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
 static OPEN_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -1702,7 +1717,7 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
         if let Some(takes) = g.open.get(&p) {
             let next = takes.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-            if next >= RECHECK {
+            if next >= recheck() {
                 closing.push(p);
                 return true;
             }
@@ -2289,7 +2304,7 @@ impl Tracked {
                     let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
                     let check_open = hot_k.is_some() && OPEN_PAGES.load(Ordering::Relaxed) > 0;
                     let stays_open = |p: &usize| {
-                        check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                        check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < recheck())
                     };
                     let chunk_need_start = need_write.len();
                     if !OPENED.load(Ordering::Acquire) {
@@ -2324,7 +2339,7 @@ impl Tracked {
                                 }
                                 let is_hot = hot_idx < all_hot.len() && all_hot[hot_idx] == p;
                                 if let Some(takes) = open_takes
-                                    && takes.load(Ordering::Relaxed) + 1 < RECHECK
+                                    && takes.load(Ordering::Relaxed) + 1 < recheck()
                                 {
                                     takes.fetch_add(1, Ordering::Relaxed);
                                     OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
@@ -2618,7 +2633,7 @@ impl Tracked {
             let guarded = |p: &usize| g.protected.contains(p);
             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
             let stays_open = |p: &usize| {
-                hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < recheck())
             };
             let all = !OPENED.load(Ordering::Acquire)
                 && whole.iter().all(|p| {

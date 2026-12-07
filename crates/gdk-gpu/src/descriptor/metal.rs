@@ -240,6 +240,16 @@ static GONE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// View-cache entries rejected by the wrap check while their record still matched.
 static WRAP_CHECK_MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Views built on a cache miss that could not be cached, by reason: no view,
+/// other inline kind or sampler placement, partial coverage, texback, typed
+/// buffer view, no owner, sampler or wrap.
+static UNCACHED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`UNCACHED`] since the last call.
+pub(crate) fn take_uncached() -> [u64; 6] {
+    UNCACHED.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 /// Releases noted by [`wrap_gone`] so far.
 fn gone_epoch() -> u64 {
     GONE_EPOCH.load(Ordering::Acquire)
@@ -1514,6 +1524,23 @@ impl MetalHeap {
         } else {
             None
         };
+        if cached.is_none() && crate::metal::queue::stats_timing_on() {
+            // Why this view could not enter the view cache (first reason that applies).
+            let reason = if !has_view {
+                0
+            } else if !(kind == 0 || (kind == super::inline::PLACED && !self.sampler)) {
+                1
+            } else if meta.missed_va != 0 {
+                2
+            } else if new_texback.is_some() {
+                3
+            } else if new_typed_view.is_some() {
+                4
+            } else {
+                5
+            };
+            UNCACHED[reason].fetch_add(1, Ordering::Relaxed);
+        }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
