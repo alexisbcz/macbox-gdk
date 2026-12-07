@@ -6442,6 +6442,21 @@ static NTSTATUS submit(void *p)
         }
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
+        if ((async_lane || loose_fence) && cb_encoded) {
+            // Encoders that skip a fence (loose render fence, async lane) may
+            // let this command buffer finish before an earlier one; the
+            // completion serial must not pass work still running, so the
+            // signal waits for every lane first.
+            id<MTLBlitCommandEncoder> tail = [commands blitCommandEncoder];
+            [tail waitForFence:fence];
+            [tail waitForFence:rfence];
+            if (afence) [tail waitForFence:afence];
+            [tail updateFence:fence];
+            [tail endEncoding];
+            rfence_armed = 0;
+            render_barrier_pending = 0;
+            async_unjoined = 0;
+        }
         [commands encodeSignalEvent:event value:serial];
         attach_residency(commands);
         if (trace_enabled && completion_word) trace.completed_before = atomic_load(completion_word);
