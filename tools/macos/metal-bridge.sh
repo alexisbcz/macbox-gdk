@@ -6377,8 +6377,19 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        pthread_once(&submit_trace_once, init_submit_trace);
+        int trace_enabled = submit_trace_threshold > 0;
+        double entered = trace_enabled ? CACurrentMediaTime() : 0;
+        u64 before = trace_enabled ? event.signaledValue : 0;
+        BOOL reached = [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
         a->done = event.signaledValue;
+        if (trace_enabled) {
+            double elapsed = CACurrentMediaTime() - entered;
+            if (elapsed >= submit_trace_threshold)
+                fprintf(stderr, "macbox_metal: wait trace target=%llu before=%llu after=%llu "
+                        "enter_ms=%.3f elapsed_ms=%.3f reached=%d\n",
+                        a->serial, before, a->done, entered * 1e3, elapsed * 1e3, reached);
+        }
     }
     return 0;
 }
