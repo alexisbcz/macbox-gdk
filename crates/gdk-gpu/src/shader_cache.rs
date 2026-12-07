@@ -368,6 +368,14 @@ fn options_key(
     *h.finalize().as_bytes()
 }
 
+/// `MACBOX_METAL_HW_RT_SHADERS=1`, as `gdk_shader`'s RayQuery sites read it.
+fn hw_rt_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_HW_RT_SHADERS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// What the translations made with `options` are keyed by: [`build`], or
 /// with host workarounds [`options_build`], and over either the Mac line's
 /// settings (`crate::mac_switches::key`). Also what the pre-build's list of
@@ -591,6 +599,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"no view marks");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And host ray queries in place of the inlined BVH walks
+    // (`MACBOX_METAL_HW_RT_SHADERS=1`, read by `gdk_shader` itself); off,
+    // nothing.
+    let key = if hw_rt_shaders() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"hw rt shaders");
         *h.finalize().as_bytes()
     } else {
         key
