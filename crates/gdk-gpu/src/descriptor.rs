@@ -318,6 +318,13 @@ static METAL_SYNC_CHANGED_SLOTS: AtomicU64 = AtomicU64::new(0);
 static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static METAL_SYNC_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// CPU time (summed over sync workers) building views for view-cache misses.
+static METAL_SYNC_MISS_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds `ns` of view-cache-miss work to the sync stats.
+pub(crate) fn note_metal_sync_miss_ns(ns: u64) {
+    METAL_SYNC_MISS_NS.fetch_add(ns, Ordering::Relaxed);
+}
 
 #[cfg(windows)]
 pub(crate) fn note_metal_sync_detail(scanned: u64, changed: u64, changed_ns: u64) {
@@ -362,8 +369,10 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let [clr, cbv, plc, vhit, phit, miss] =
         METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+    let miss_ms = METAL_SYNC_MISS_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let wrap_stale = metal::take_wrap_check_misses() as f64 / f;
     format!(
-        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0} miss_cpu={miss_ms:.2}ms wrap_stale={wrap_stale:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
     )
 }
 

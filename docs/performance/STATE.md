@@ -15,10 +15,10 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: E004, branch `macbox-perf-srt` (fork + tracing) with the 256 px cap and submit trace
+- Active experiment and phase: none running; preparing a batch of host-side fixes before the next game run (operator asked for fewer, batched game tests)
 - Base and working commits: `macbox-perf-srt` in worktree `/Users/alex/game/macbox-host`; old line `macbox-perf` kept as the PR #93 control
-- Current process and log: E004 launched 15:22 local, `MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_METAL_STATS=1 MACBOX_METAL_SUBMIT_TRACE_MS=25 macbox-host/target/fps-launch.sh`; log `/Users/alex/game/macbox-performance/e004/launch.log`
-- Last verified result: [E003b](EXPERIMENTS.md#e003b--fork-with-its-own-24-gb-bench-preset): fork plus 256 px texture cap, 9.86 FPS median in the heavy scene (baseline 3.39)
-- Next concrete action: confirm E004 matches E003b FPS, then rank its submit-trace phases and pick the next intervention
+- Current process and log: game stopped after E007
+- Last verified result: E005b/E006: host-bound at ~9 FPS (GPU busy 40%); sync_heaps view-cache misses cost ~20 ms of worker CPU per frame; E007 rejected the wrap-epoch explanation
+- Next concrete action: code the batch, namely miss-reason counters, caching for the dominant uncacheable kind, and cheaper false-dirty texture checks in `upload_viewed` (94% of dirty texture items are unchanged). Run workspace and synthetic Metal tests, then do one matched game run against E003b
 - Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
 - Pending checks, local commits or push: none

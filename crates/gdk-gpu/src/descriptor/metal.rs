@@ -191,6 +191,8 @@ struct CachedMetalView {
     tex_root: u64,
     wrap_id: u64,
     wrap_epoch: u64,
+    /// [`gone_epoch`] before the view was resolved (`MACBOX_VIEW_CACHE_WRAP_CHECK=gone`).
+    gone_epoch: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -223,12 +225,85 @@ fn placed_tex_shard(key: u64) -> usize {
     ((key ^ (key >> 16) ^ (key >> 33)) as usize) & (VIEW_CACHE_SHARDS - 1)
 }
 
+/// Wrap instances released by [`wrap_gone`], newest last, for the view cache
+/// to tell whether the wrap a cached view resolved to is still there.
+const GONE_RING_LEN: usize = 4096;
+/// Longest stretch of releases a cached view is checked across; older
+/// entries are rebuilt (a miss) rather than scanned.
+const GONE_SCAN_MAX: u64 = 1024;
+struct GoneRing {
+    epoch: u64,
+    ids: [(u64, u64); GONE_RING_LEN],
+}
+static GONE_RING: RwLock<GoneRing> = RwLock::new(GoneRing { epoch: 0, ids: [(0, 0); GONE_RING_LEN] });
+static GONE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// View-cache entries rejected by the wrap check while their record still matched.
+static WRAP_CHECK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Releases noted by [`wrap_gone`] so far.
+fn gone_epoch() -> u64 {
+    GONE_EPOCH.load(Ordering::Acquire)
+}
+
+fn note_gone(wrap_id: u64) {
+    let mut ring = GONE_RING.write().unwrap_or_else(|e| e.into_inner());
+    ring.epoch += 1;
+    let e = ring.epoch;
+    ring.ids[(e as usize) & (GONE_RING_LEN - 1)] = (e, wrap_id);
+    GONE_EPOCH.store(e, Ordering::Release);
+}
+
+/// Whether `wrap_id` was released after `since` (unknown counts as released).
+fn gone_since(wrap_id: u64, since: u64) -> bool {
+    let cur = gone_epoch();
+    if cur == since {
+        return false;
+    }
+    if cur.saturating_sub(since) > GONE_SCAN_MAX {
+        return true;
+    }
+    let ring = GONE_RING.read().unwrap_or_else(|e| e.into_inner());
+    for e in (since + 1)..=ring.epoch {
+        let (ep, id) = ring.ids[(e as usize) & (GONE_RING_LEN - 1)];
+        if ep != e || id == wrap_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// `MACBOX_VIEW_CACHE_WRAP_CHECK=gone`: a cached view of a wrap stays valid
+/// until that wrap is released, instead of until any wrap is added.
+fn wrap_check_gone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_VIEW_CACHE_WRAP_CHECK").is_ok_and(|v| v == "gone");
+        if on {
+            tracing::info!("MACBOX_VIEW_CACHE_WRAP_CHECK=gone: cached views of a wrap last until that wrap is released");
+        }
+        on
+    })
+}
+
+/// View-cache misses caused by the wrap check, since the last call.
+pub(crate) fn take_wrap_check_misses() -> u64 {
+    WRAP_CHECK_MISSES.swap(0, Ordering::Relaxed)
+}
+
 fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     if cached.sampler != sampler {
         return None;
     }
-    if cached.wrap_id != 0 && cached.wrap_epoch != crate::metal::memory::wrap_epoch() {
-        return None;
+    if cached.wrap_id != 0 {
+        let stale = if wrap_check_gone() {
+            gone_since(cached.wrap_id, cached.gone_epoch)
+        } else {
+            cached.wrap_epoch != crate::metal::memory::wrap_epoch()
+        };
+        if stale {
+            WRAP_CHECK_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     }
     if let Some(w) = &cached.owner {
         let t = w.upgrade()?;
@@ -1065,6 +1140,7 @@ impl MetalHeap {
                     }
                 }
                 if !batch_keys.is_empty() {
+                    let t_miss = timed.then(std::time::Instant::now);
                     let forgot_before = super::views_forgot();
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key, i, generation), pin) in stripe_live.iter().copied().zip(pins) {
@@ -1091,6 +1167,9 @@ impl MetalHeap {
                     }
                     if !placed_inserts.is_empty() {
                         insert_placed_tex_cache_batch(&mut placed_inserts);
+                    }
+                    if let Some(t) = t_miss {
+                        super::note_metal_sync_miss_ns(t.elapsed().as_nanos() as u64);
                     }
                 }
                 pos = end_pos;
@@ -1381,6 +1460,7 @@ impl MetalHeap {
         Option<(u64, u32)>,
         Option<CachedMetalView>,
     ) {
+        let gone_before = gone_epoch();
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
@@ -1426,6 +1506,7 @@ impl MetalHeap {
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
                 wrap_id,
                 wrap_epoch: epoch_before,
+                gone_epoch: gone_before,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
@@ -2829,6 +2910,7 @@ fn typed_view(
 /// returned so the caller drops them outside `SPANS`/`WRAPS` locks (their
 /// `Drop` buries the Metal handles once in-flight GPU work finishes).
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Arc<TypedView>> {
+    note_gone(wrap_id);
     let mut views = forget_uses(wrap_id);
     if let Some(removed) = typed_shard(wrap_id)
         .write()

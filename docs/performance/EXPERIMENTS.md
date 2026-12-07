@@ -57,6 +57,24 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Result:** 8.72 FPS median over 15 heavy summaries. Gaps over 5 ms followed 23% of buffers that added residency and 21% of those that did not. Residency growth does not explain the gaps (hypothesis rejected). The GPU-idle split reversed between thresholds. At 25 ms (E004), 61% of the span was idle with committed work waiting. At 10 ms (E005), 57% was idle with an empty queue and 12% idle with work waiting.
 - **Decision:** Thresholded final-buffer traces cannot establish GPU-side stalls. The GPU counter (about 45 of 115 ms per frame) and the submit worker's idle time (48 ms per frame in E003b) both indicate that the host is the limiter. The title thread pays for `sync_heaps` (about 20 ms per frame, of which 13 ms processes about 32k changed descriptors) and `upload_viewed` (about 9 ms) inside `ExecuteCommandLists`. Make these the next target. A trace of every final buffer (`MACBOX_METAL_SUBMIT_TRACE_MS=0.001`) runs as E005b to confirm the split.
 
+## E005b — Every final command buffer traced
+
+- **Setup:** As E005 with `MACBOX_METAL_SUBMIT_TRACE_MS=0.001` (14,004 records). Local log `macbox-performance/e005/all.log`.
+- **Result:** 9.32 FPS median. Over the last 60% of the trace the GPU was busy 40% of the time, idle with an empty queue 50%, and idle with committed work waiting 10%. The GPU counter agrees (48 of 107 ms per frame).
+- **Per-thread CPU:** In the heavy scene one thread ran at 90–98% CPU while all others ran at 20–40%. The frame follows one saturated serial thread, most likely the title's render thread, which also calls `ExecuteCommandLists`.
+
+## E006 — Cost of view-cache misses in `sync_heaps`
+
+- **Change:** Stats-only counter of CPU time spent building views for view-cache misses (`miss_cpu` in the `cpu breakdown` line).
+- **Result:** 9.20 FPS median. Each frame saw about 7,400–7,800 misses costing 18.7–21.6 ms of sync-worker CPU, about 2.6 µs per miss. Cache hits (about 9k per frame) are nearly free. Sync's wall time was 17.6–21 ms per frame, of which 13–14 ms was change processing.
+- **Cause found in code:** `resolve_cached_entry` rejects any cached view of a wrap once the global `wrap_epoch` has changed. That epoch increments whenever any wrap is added, and wraps are added continually, so wrap-backed views are rebuilt almost every sync. Removed wraps all pass through `descriptor::metal::wrap_gone`, which nulls dependent slots but leaves `VIEW_CACHE` untouched.
+
+## E007 — Keep cached views until their own wrap is released
+
+- **Change:** `wrap_gone` records the released wrap ID in a 4,096-entry ring. Each cached view stores the ring's epoch from before it was resolved. With `MACBOX_VIEW_CACHE_WRAP_CHECK=gone`, a cached view stays valid unless its own wrap was released since then, or more than 1,024 releases have passed, which is treated as stale. The default behavior is unchanged. A counter (`wrap_stale`) reports misses caused by the wrap check in either mode.
+- **Result (variant only, `e007/gone.log`):** The wrap check caused 84–204 of the 8,400–9,400 misses per frame. Miss CPU stayed at 22–31 ms per frame. The heavy window ran at 5.10 FPS median with a busier descriptor load (35k–41k changes per frame against 24k–29k in E006), so this window does not measure throughput.
+- **Decision:** The hypothesis is rejected. The global wrap epoch is not the main source of misses. The switch stays opt-in and is not proposed as a default. The misses are records that are new or that the cache refuses to store (texback, typed buffer views, partial coverage, no owner). The next batch counts misses by these reasons and fixes the dominant one before the next game run.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
