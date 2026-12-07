@@ -165,6 +165,28 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
   - E020e (with the completion join): 7.6–7.9 FPS, enc_sum 40.4 ms (async 5.4), 9 joins per frame, no GPU errors. Snapshots are clean.
 - **Decision:** Kept as opt-in. In Low Power Mode it is within noise of E018 (7.2–7.6 FPS). Its real gain needs a battery-mode run, where the GPU rather than the host sets the frame time.
 
+## E021 — Low Power Mode off on AC: the async lane measured
+
+- **Setup:** AC power, `powermode 0` (the user turned Low Power Mode off). E017 switches.
+- **Result:** With `MACBOX_METAL_ASYNC_LANE=1`: **26.1–26.5 FPS**, enc_sum 37.6 ms, cb 36.8 ms, 9 lane joins per frame, no GPU errors. Without it (E021b): 25.7–25.8 FPS, enc_sum 38.8 ms. The async lane is worth about +0.6 FPS (+2.4%) and stays in the best configuration.
+- **Gap left:** frames are 38 ms against 33.3; GPU time is 36.6 ms, so about 4 ms of GPU time per frame still has to go.
+
+## E022 — `MACBOX_QUAD_SWAP=1` with `MACBOX_VIEW_INLINE=1`
+
+- **Result:** 17.3–17.9 FPS. GPU time did not improve (enc_sum 38.9 ms), and frames grew to 56 ms on the host side. Rejected.
+
+## E023 — Cost of compute barriers (`MACBOX_METAL_DROP_CBARRIER=1`, diagnostic)
+
+- **Idea:** about 444 compute barriers and 220 encoder boundaries per frame each drain the GPU. Dropping every compute barrier would bound what eliding redundant ones could save.
+- **Result:** The title faulted while loading (page fault on a read in title code) once its compute work ran unordered. No measurement. The switch stays as a diagnostic only.
+- **Shader IR look:** The converted Metal IR (`llvm-dis` from Homebrew LLVM on the metallib inside the IR cache) of the largest compute program has 41k predicated selects on 8.7k distinct lane conditions, 25k `and i1`, and about 24k float multiply/add/fma. The structurizer already proves EXEC where it can and caches each guard per block, so the remaining selects mostly mirror the console compiler's own if-converted code. No quick, exact win there.
+
+## Fork survey (2026-12-07)
+
+- `0xjohnnydev/macbox-gdk` PR #83 (indirect compute overlaps until the title's barrier): our base already defaults to fully concurrent compute, which goes further. Nothing to take.
+- PR #92 (amortized view-cache pruning), #98 (separate residency set for wraps), #71, #76, #77: correctness or host-side; not merged here.
+- `srt54558/main` (15 commits): fast-trace SAH BVH, single-call opaque hardware ray queries across all 31 RT sites, render IMP cache, faster descriptor sync, eviction-stall fixes and background release. **Merged** (b9d7887). Two conflicts were resolved: the descriptor cache now inserts after the stripe loop and keeps our miss timing, and the bridge uses `commit_residency_rt()`. The merged code called `crate::metal::on()` outside its Windows gate, which broke the host build; that is fixed (7850320).
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
