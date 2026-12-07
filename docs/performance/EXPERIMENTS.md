@@ -33,6 +33,16 @@ Append a short record after every experiment, including inconclusive runs. Updat
 - **Caveats:** Not a single-variable change. The 256 px streamed-texture cap reduces texture detail and memory, and visual output could not be checked because screen capture is unavailable to this session. Frame generation was off in both runs.
 - **Decision:** The best measured configuration so far, at about 2.9× baseline. E003c reruns with a 1024 px cap to separate the cap's contribution from the fork's code changes.
 
+## E003c — Fork with a 1024 px texture cap
+
+- **Setup:** As E003b with `MACBOX_METAL_MAX_TEX_DIM=1024`. Local log `macbox-performance/e003/tex1024.log`.
+- **Result:** The intro was capped at 30 FPS as in every run. In the heavy scene three summaries reached 3.4–4.1 FPS with 59 ms GPU and 4.1 GB of live textures. Two GPU errors followed, and the title then crashed with an unhandled page fault about 40 s into the scene.
+- **Decision:** Only the 256 px cap is stable with the fork on this Mac. Most of the E003b gain appears tied to the cap, but one crashed run cannot settle the split. The fork's host-side changes remain unmeasured in isolation.
+
+## Branch decision — rebase instead of merge
+
+A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two incompatible physical-mip schemes were involved: PR #93's `host_mip_base` and the fork's `base_mip` texture cap. Stacking them risks double level offsets in copies, uploads and downloads. The new branch `macbox-perf-srt` puts this branch's tracing and docs on top of the fork. On that branch the trace keeps entry, lock, commit and GPU start/end timestamps. Residency sub-timings read zero because the fork rewrote residency commits.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
