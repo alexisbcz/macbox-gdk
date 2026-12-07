@@ -2,7 +2,7 @@
 
 **Objective:** Sustained 30 new game FPS across the roadmap's gameplay and streaming gate on the 24 GB M4 Pro.
 
-**Status:** In progress. The most recent saved benchmark is the instrumented restart in [RESTART-TRACE.md](RESTART-TRACE.md). The median of its slow-scene frame summaries was 1.85 FPS. Verify whether the game process is still alive before starting another run.
+**Status:** In progress. Best so far: 26.1–26.5 FPS (E021); about 4 ms of GPU time per frame left to find. Verify that no game process is alive before starting another run.
 
 ## Resume here
 
