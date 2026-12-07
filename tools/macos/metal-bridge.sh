@@ -4815,6 +4815,9 @@ static NTSTATUS submit(void *p)
                 static int drop_cbarrier = -1;
                 if (drop_cbarrier < 0) {
                     // Diagnostic only, wrong pictures: what compute barriers cost.
+                    // Dangerous: in E023 the title read garbage, crashed, and a
+                    // compute shader kept the GPU at 100% with 15 GB wired for
+                    // hours, leaving the process unkillable until a restart.
                     const char *v = getenv("MACBOX_METAL_DROP_CBARRIER");
                     drop_cbarrier = (v && v[0] == '1') ? 1 : 0;
                 }
