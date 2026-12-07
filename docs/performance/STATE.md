@@ -6,20 +6,20 @@
 
 ## Resume here
 
-1. Recover or archive the previous run. Its machine-local log is `/Users/alex/game/macbox-performance/reboot-trace/launch.log`. Confirm the live process and its build before using new rows.
-2. Start experiment E002. Reproduce the same warm slow scene and capture queue depth, auxiliary and present timing, and predecessor dependencies. Compare against the E001 trace and a control with profiling disabled. Start from the submission scheduling path because the largest observed delays were after commit.
-3. Pick one verified cause, implement the smallest safe change, and run a matched benchmark and repository checks. Push the result or a sanitized negative-result checkpoint.
-4. Proceed to the next item in [ROADMAP.md](ROADMAP.md) when evidence no longer supports the current lead.
+The workstation's operating manual is `/Users/alex/game/CLAUDE.md` (outside the repo; commands, rules and the run procedure).
+
+1. Confirm the machine is clean: no `gdk-run.exe` or stuck `wine` process in state `E`, GPU idle (`ioreg -r -d 1 -w 0 -c IOAccelerator | grep "Device Utilization"`), and `pmset -g | grep powermode` shows `0`.
+2. **E024:** run the best configuration on this branch, which now includes the merged `srt54558/main` (fast-trace BVH, single-call hardware ray queries, render IMP cache, faster descriptor sync, eviction-stall fixes). The first launch rebuilds and retranslates; measure once at steady state. Compare against E021 (26.1–26.5 FPS, enc_sum 37.6 ms). Check snapshots.
+3. If E024's ray tracing changed, repeat the hardware-RT comparison (`MACBOX_METAL_HW_RT_SHADERS=1` against unset).
+4. Safety: implement nxnative-style loop containment in the translator (a per-thread cap on every compute loop, plus a GPU-side abort word that capped loops poll every 1,024 iterations; seedds/nxnative PR #2709, landed as bb574c70) so a shader looping on garbage can't hold the GPU after a crash.
+5. GPU time, about 4 ms to find: elide compute barriers between dispatches that provably touch different resources; a second fence chain so compute after render can skip waits the title didn't ask for; find which part of `MACBOX_METAL_FAST_IR=2` gains, to keep only that; store-action discards for render passes.
 
 ## Checkpoint fields
 
-Replace this section's current values before starting a long run and after every material result.
-
-- Active experiment and phase: none running. Best configuration so far: `MACBOX_METAL_FAST_IR=2 MACBOX_METAL_LOOSE_FENCE=1 MACBOX_VIEW_CACHE_TYPED=1` on the bench preset (`MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1`)
-- Base and working commits: `macbox-perf-srt` (worktree `/Users/alex/game/macbox-host`), which merges `srt54558/main` `4cfa0af`
-- Current process and log: game stopped after E018
-- Last verified result: E017, 25.6–25.9 FPS with 37.6 ms of GPU per frame, in normal power mode (on battery). E018 repeated it on AC in Low Power Mode at 7.4 FPS. **The machine's AC profile has Low Power Mode on**, which explains all earlier variance
-- Next concrete action: benchmark only in normal power mode (the operator decides the AC power setting). GPU-side candidates: an async-compute Metal queue (at most about 9% of the stream words), finding which part of FAST_IR=2 gains, and store-action discards
-- Working rule from the operator: batch code changes and validate with workspace and synthetic tests, then run the game once per batch rather than once per change
-- Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
-- Pending checks, local commits or push: none
+- Active experiment and phase: none running. Next: E024.
+- Best configuration so far: `MACBOX_METAL_ASYNC_LANE=1 MACBOX_METAL_FAST_IR=2 MACBOX_METAL_LOOSE_FENCE=1 MACBOX_VIEW_CACHE_TYPED=1` on the bench preset (`MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1`), `MACBOX_METAL_STATS=2` for profiling.
+- Base and working commits: `perf-srt` in worktree `/Users/alex/game/macbox-host`, pushed as `fork/macbox-perf-srt`; it merges `srt54558/main` up to cb21839.
+- Last verified result: E021, 26.1–26.5 FPS on AC with Low Power Mode off (enc_sum 37.6 ms, frames 38 ms). Without the async lane 25.8 FPS.
+- Power: the user turned Low Power Mode off on AC (`powermode 0`). Check it with every run.
+- Blockers and recovery: a crashed run can leave a shader spinning on the GPU (E023); only a restart clears it, and the user decides when to restart.
+- Pending checks, local commits or push: none.
