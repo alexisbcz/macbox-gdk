@@ -89,6 +89,8 @@ static id<MTLResidencySet> residency_wraps;
 static id<MTLResidencySet> residency_recent;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_added;
+/* Allocations and bytes added to any residency set since the last commit (submit trace). */
+static u64 residency_pending_allocs, residency_pending_bytes;
 static u64 residency_removed;
 static int residency_wraps_added;
 static u64 residency_wraps_removed;
@@ -463,7 +465,7 @@ static void init_submit_trace(void)
 
 struct submit_trace {
     double entered, locked;
-    u64 residency_wait_ns, residency_commit_ns, completed_before;
+    u64 residency_wait_ns, residency_commit_ns, completed_before, residency_bytes;
     int residency_commits;
 };
 
@@ -475,10 +477,10 @@ static void report_submit_trace(struct submit_trace trace, id<MTLCommandBuffer> 
         || end - trace.entered < submit_trace_threshold) return;
     fprintf(stderr,
             "macbox_metal: submit trace serial=%llu enter_ms=%.3f lock_ms=%.3f commit_ms=%.3f "
-            "residency_wait_ms=%.3f residency_commit_ms=%.3f residency_sets=%d "
+            "residency_wait_ms=%.3f residency_commit_ms=%.3f residency_sets=%d residency_mib=%.1f "
             "completed_before=%llu start_ms=%.3f end_ms=%.3f callback_ms=%.3f\n",
             serial, trace.entered * 1e3, (trace.locked - trace.entered) * 1e3, committed * 1e3,
-            trace.residency_wait_ns * 1e-6, trace.residency_commit_ns * 1e-6, trace.residency_commits,
+            trace.residency_wait_ns * 1e-6, trace.residency_commit_ns * 1e-6, trace.residency_commits, trace.residency_bytes / 1048576.0,
             trace.completed_before, start * 1e3, end * 1e3, CACurrentMediaTime() * 1e3);
 }
 
@@ -823,6 +825,8 @@ static void make_resident(id<MTLAllocation> allocation)
         [residency addAllocation:allocation];
         residency_added = 1;
     }
+    residency_pending_allocs++;
+    residency_pending_bytes += allocation.allocatedSize;
     os_unfair_lock_unlock(&residency_lock);
 }
 
@@ -847,6 +851,8 @@ static void make_resident_wrap(id<MTLAllocation> allocation)
     os_unfair_lock_lock(&residency_lock);
     [residency_recent addAllocation:allocation];
     residency_recent_added = 1;
+    residency_pending_allocs++;
+    residency_pending_bytes += allocation.allocatedSize;
     os_unfair_lock_unlock(&residency_lock);
 }
 
@@ -863,11 +869,16 @@ static void unmake_resident_wrap(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
-static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *r_ns, u64 *rw_ns, u64 *rr_ns)
+static u64 commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *r_ns, u64 *rw_ns, u64 *rr_ns, u64 *bytes_out)
 {
+    u64 added_allocs = 0;
     os_unfair_lock_lock(&residency_lock);
     if (residency_added || residency_wraps_added || residency_recent_added) {
         u64 n = 0;
+        added_allocs = residency_pending_allocs;
+        if (bytes_out) *bytes_out += residency_pending_bytes;
+        residency_pending_allocs = 0;
+        residency_pending_bytes = 0;
         if (residency_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency commit];
@@ -907,6 +918,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (measure && cnt_out) *cnt_out += n;
     }
     os_unfair_lock_unlock(&residency_lock);
+    return added_allocs;
 }
 
 static void prune_empty_tex_heaps(void);
@@ -2037,7 +2049,7 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
-                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL, NULL);
 
                                 u64 now_fg = now_ns();
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -2210,7 +2222,7 @@ static NTSTATUS present(void *p)
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
             if (rfence_armed) {
@@ -4151,7 +4163,11 @@ static NTSTATUS submit(void *p)
                 gprof_cur = -1; \
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
-#define FLUSH_RESIDENCY() do { commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns); } while (0)
+#define FLUSH_RESIDENCY() do { \
+            u64 _rc0 = trace_enabled ? now_ns() : 0; \
+            u64 _ra = commit_residency_added(st_on || trace_enabled, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns, trace_enabled ? &trace.residency_bytes : NULL); \
+            if (trace_enabled && _ra) { trace.residency_commits += _ra; trace.residency_commit_ns += now_ns() - _rc0; } \
+        } while (0)
 #define FLUSH_PRE_MFX() do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER } \
@@ -6181,7 +6197,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
-        commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns);
+        FLUSH_RESIDENCY();
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
             gstats.words += a->words;

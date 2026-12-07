@@ -43,6 +43,20 @@ Append a short record after every experiment, including inconclusive runs. Updat
 
 A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two incompatible physical-mip schemes were involved: PR #93's `host_mip_base` and the fork's `base_mip` texture cap. Stacking them risks double level offsets in copies, uploads and downloads. The new branch `macbox-perf-srt` puts this branch's tracing and docs on top of the fork. On that branch the trace keeps entry, lock, commit and GPU start/end timestamps. Residency sub-timings read zero because the fork rewrote residency commits.
 
+## E004 — `macbox-perf-srt` with the 256 px cap and a 25 ms submit trace
+
+- **Setup:** Branch `macbox-perf-srt` (fork + tracing), E003b settings plus `MACBOX_METAL_SUBMIT_TRACE_MS=25`. Local log `macbox-performance/e004/launch.log`.
+- **Throughput:** 16 heavy summaries had a median of 6.21 FPS and 62 ms of GPU time, with zero GPU errors. That is lower than E003b's 9.86 FPS. Trace output (5,322 records) and scene timing differ, so this run is not a throughput comparison.
+- **Trace (last two-thirds of records):** Median entry-to-commit was 1.5 ms. Commit-to-start had a median of 137 ms and p95 325 ms. Median GPU execution was 2.9 ms. About 10 command buffers were in flight (median backlog). Traced GPU work covered only 31% of the 59 s span.
+- **Apparent finding (retracted in E005):** In 24% of consecutive traced pairs, the GPU sat idle for more than 5 ms while the next buffer was already committed, about 32 s in total. The trace logs only the final command buffer of each submission, and only when entry-to-end time reaches the threshold. Short, intermediate and present buffers are invisible, so these "idle" gaps can hold untraced GPU work.
+- **Next:** E005 records the allocations and bytes added to residency sets before each command buffer.
+
+## E005 — Residency growth versus GPU gaps, and threshold bias
+
+- **Setup:** As E004 with the bridge now recording allocations and MiB added to residency sets before each traced buffer, threshold 10 ms. Local log `macbox-performance/e005/launch.log`. Scripts `gap_residency.py` and `idle_split.py` are in the local workbench.
+- **Result:** 8.72 FPS median over 15 heavy summaries. Gaps over 5 ms followed 23% of buffers that added residency and 21% of those that did not. Residency growth does not explain the gaps (hypothesis rejected). The GPU-idle split reversed between thresholds. At 25 ms (E004), 61% of the span was idle with committed work waiting. At 10 ms (E005), 57% was idle with an empty queue and 12% idle with work waiting.
+- **Decision:** Thresholded final-buffer traces cannot establish GPU-side stalls. The GPU counter (about 45 of 115 ms per frame) and the submit worker's idle time (48 ms per frame in E003b) both indicate that the host is the limiter. The title thread pays for `sync_heaps` (about 20 ms per frame, of which 13 ms processes about 32k changed descriptors) and `upload_viewed` (about 9 ms) inside `ExecuteCommandLists`. Make these the next target. A trace of every final buffer (`MACBOX_METAL_SUBMIT_TRACE_MS=0.001`) runs as E005b to confirm the split.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
