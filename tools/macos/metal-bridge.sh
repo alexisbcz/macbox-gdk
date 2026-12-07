@@ -451,6 +451,37 @@ static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial
                 (done.GPUEndTime - done.GPUStartTime) * 1e3);
 }
 
+// End-to-end timing for the final command buffer of each title submission.
+static pthread_once_t submit_trace_once = PTHREAD_ONCE_INIT;
+static double submit_trace_threshold;
+
+static void init_submit_trace(void)
+{
+    const char *value = getenv("MACBOX_METAL_SUBMIT_TRACE_MS");
+    if (value) submit_trace_threshold = strtod(value, NULL) * 1e-3;
+}
+
+struct submit_trace {
+    double entered, locked;
+    u64 residency_wait_ns, residency_commit_ns, completed_before;
+    int residency_commits;
+};
+
+static void report_submit_trace(struct submit_trace trace, id<MTLCommandBuffer> done,
+                                u64 serial, double committed)
+{
+    double start = done.GPUStartTime, end = done.GPUEndTime;
+    if (done.status != MTLCommandBufferStatusCompleted || start < committed || end < start
+        || end - trace.entered < submit_trace_threshold) return;
+    fprintf(stderr,
+            "macbox_metal: submit trace serial=%llu enter_ms=%.3f lock_ms=%.3f commit_ms=%.3f "
+            "residency_wait_ms=%.3f residency_commit_ms=%.3f residency_sets=%d "
+            "completed_before=%llu start_ms=%.3f end_ms=%.3f callback_ms=%.3f\n",
+            serial, trace.entered * 1e3, (trace.locked - trace.entered) * 1e3, committed * 1e3,
+            trace.residency_wait_ns * 1e-6, trace.residency_commit_ns * 1e-6, trace.residency_commits,
+            trace.completed_before, start * 1e3, end * 1e3, CACurrentMediaTime() * 1e3);
+}
+
 enum {
     GPROF_COMP_TITLE = 0,
     GPROF_COMP_CLAMP = 1,
@@ -3963,11 +3994,16 @@ static NTSTATUS submit(void *p)
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        pthread_once(&submit_trace_once, init_submit_trace);
+        int trace_enabled = submit_trace_threshold > 0;
+        struct submit_trace trace = {0};
+        if (trace_enabled) trace.entered = CACurrentMediaTime();
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
+        if (trace_enabled) trace.locked = CACurrentMediaTime();
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
@@ -6133,7 +6169,6 @@ static NTSTATUS submit(void *p)
 #undef END_BLIT
 #undef END_RENDER
 #undef FLUSH_PRE_MFX
-#undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
@@ -6193,10 +6228,13 @@ static NTSTATUS submit(void *p)
         }
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
+        [commands encodeSignalEvent:event value:serial];
+        attach_residency(commands);
+        if (trace_enabled && completion_word) trace.completed_before = atomic_load(completion_word);
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
-        [commands encodeSignalEvent:event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (trace_enabled) report_submit_trace(trace, done, serial, committed);
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
