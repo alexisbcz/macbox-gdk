@@ -122,6 +122,17 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Change:** New switches `MACBOX_METAL_IR_COHERENT=0|1` and `MACBOX_METAL_IR_BOUNDS=0|1`, folded into the IR cache key and directory tag. All 89 Metal tests pass with each.
 - **Result:** The switch was confirmed active (new cache directory). It ran at 23.3–24.0 FPS, with title compute at 16.6 ms against 16.9. **No effect:** coherence is not what makes compute slow. The switch stays opt-in.
 
+## E014 — Hardware RT with correctly keyed translations
+
+- **Fix:** Shader translations now key on `MACBOX_METAL_HW_RT_SHADERS`, so translations cached without the RayQuery substitution are not reused (E010's flaw).
+- **Result (`MACBOX_METAL_HW_RT=1`, `MACBOX_METAL_HW_RT_SHADERS=1`, typed cache):** Steady 23.5–23.7 FPS with 41.2 ms of GPU per frame, the same as without RT. Compute moved between buckets (title 14.3, mix 11.9) but totals the same, about 26 ms. **No gain.** It stays off.
+
+## E015 — Cost of the title's software ray walks (`MACBOX_BVH_MISS=1`)
+
+- **Result:** 24.3–25.0 FPS with 39.0–39.8 ms of GPU, so all BVH traversal costs only about 1.5–2 ms of GPU per frame. It is not the lever. The switch would also blank reflections, so it stays off.
+- **Queues (new `exec_kind` counter):** Per frame, the direct queue gets 10 `ExecuteCommandLists` calls with 200 segments, and the compute queue 7 calls with 9 segments. The title uses async compute. Our Metal path serializes everything on one queue behind one fence.
+- **Encoders per frame (bridge stats):** 69 compute, 113 render and 29 blit encoders; about 2,470 dispatches (910 indirect); 444 compute memory barriers; command-buffer gaps of only 0.8 ms per frame. The GPU is fully busy running the title's work.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
