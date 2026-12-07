@@ -402,8 +402,11 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>| {
+    let submit_chunk = |lane: u64, items: Vec<(SubmittedSegment, bool)>| {
         let mut batch_words: Vec<u64> = Vec::new();
+        if gpu_profile_on() {
+            batch_words.extend_from_slice(&super::Stream::tag_words(lane));
+        }
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
         let mut any_commands = false;
@@ -480,7 +483,7 @@ fn pump(s: &mut State) -> u32 {
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(SubmittedSegment, bool)>| {
+    let submit_batch = |lane: u64, items: Vec<(SubmittedSegment, bool)>| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
@@ -493,7 +496,7 @@ fn pump(s: &mut State) -> u32 {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(lane, std::mem::take(&mut chunk));
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -505,17 +508,22 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(lane, chunk);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<SubmittedSegment>| {
+    let mut run = |queue: usize, segments: Vec<SubmittedSegment>| {
+        let lane = if gpu_profile_on() { u64::from(crate::queue::queue_kind(queue as This)) } else { 0 };
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect());
+        submit_batch(lane, segments.into_iter().map(|s| (s, true)).collect());
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect());
+    let mut run_joined = |queue: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
+        let lane = match queue {
+            Some(q) if gpu_profile_on() => u64::from(crate::queue::queue_kind(q as This)),
+            _ => 255,
+        };
+        submit_batch(lane, segments.into_iter().map(|(s, _)| (s, true)).collect());
     };
     let leaves = |s: &SubmittedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -738,6 +746,12 @@ static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
 static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `MACBOX_METAL_STATS>=2`: the bridge's GPU profile (lanes are tagged for it).
+fn gpu_profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_STATS").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n >= 2))
+}
 
 pub(crate) fn stats_timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -539,6 +539,8 @@ static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u
 }
 
 static _Atomic u64 gprof_accum[GPROF_BUCKETS];
+/* GPU ticks of encoders made from the D3D12 compute queue's work (`K_TAG`). */
+static _Atomic u64 gprof_async_ticks;
 static id<MTLCounterSet> gprof_ts_set;
 static int gprof_ts_checked;
 static __strong id<MTLCounterSampleBuffer> gprof_ring_sb[GPROF_SLOTS];
@@ -682,10 +684,11 @@ static void stats_maybe_report_locked(void)
             double bs = raw[GPROF_BLIT_SDEPTH] * to_ms;
             double bo = raw[GPROF_BLIT_OTHER] * to_ms;
             double enc_sum = ct + cc + cm + ca + rd + rc + bs + bo;
+            double async_ms = atomic_exchange(&gprof_async_ticks, 0) * to_ms;
             fprintf(stderr,
                     "macbox_metal: gpu_ms/frame (n=%llu): cb=%.2f mfx=%.2f | comp(title=%.2f clamp=%.2f mix=%.2f aux=%.2f) "
-                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f\n",
-                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum);
+                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f async=%.2f\n",
+                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum, async_ms);
             struct gprof_chot csnap[512];
             struct gprof_rhot rsnap[64];
             u64 cn = 0, rn = 0;
@@ -3413,7 +3416,8 @@ enum {
     K_SPATIAL_UPSCALE = 27,
     K_TEMPORAL_UPSCALE = 28,
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
-    K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
+    K_METALFX_INTERPOLATE = 31,
+    K_TAG = 32, // lane: the D3D12 queue type the following work came from (profiling only) // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
@@ -4182,6 +4186,7 @@ static NTSTATUS submit(void *p)
             loose_fence = (v && v[0] == '1') ? 1 : 0;
         }
         int barrier_since_render = 1, rfence_skipped = 0;
+        u64 cur_lane = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
@@ -4259,7 +4264,7 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(gprof_nsamp + 1); \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 gprof_cur = (int)gprof_rc; \
-                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
+                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = (uint16_t)(cur_lane == 2 ? 0x100 : 0), .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
@@ -4283,7 +4288,7 @@ static NTSTATUS submit(void *p)
                 bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(gprof_nsamp + 1); \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
                 gprof_cur = (int)gprof_rc; \
-                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 2, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
+                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 2, .flags = (uint16_t)(cur_lane == 2 ? 0x100 : 0), .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
                 blit = [commands blitCommandEncoder]; \
@@ -5086,7 +5091,7 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 3);
                     gprof_cur = (int)gprof_rc;
                     gprof_recs[gprof_rc++] = (struct gprof_rec){
-                        .kind = 1, .flags = (uint16_t)(has_color_att ? 0 : 1),
+                        .kind = 1, .flags = (uint16_t)((has_color_att ? 0 : 1) | (cur_lane == 2 ? 0x100 : 0)),
                         .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
                         .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
                         .rw = (uint16_t)o[48], .rh = (uint16_t)o[49], .cpipe = 0,
@@ -5964,6 +5969,12 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_TAG:
+                if (len != 2) { ok = 0; break; }
+                // A new lane starts new compute/blit encoders so each is one lane's.
+                if (o[0] != cur_lane && gprof_sb) { END_COMPUTE END_BLIT }
+                cur_lane = o[0];
+                break;
             case K_METALFX_INTERPOLATE: {
                 if (len != 14) { ok = 0; break; }
                 id<MTLTexture> color_t = o[1] ? OBJ(o[1]) : nil;
@@ -6403,6 +6414,7 @@ static NTSTATUS submit(void *p)
                     if (resolved && resolved.length >= nsamp_cap * sizeof(MTLCounterResultTimestamp)) {
                         const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)resolved.bytes;
                         u64 loc[GPROF_BUCKETS] = {0};
+                        u64 loc_async = 0;
                         struct gprof_chot lchot[256];
                         struct gprof_rhot lrhot[32];
                         u64 lcn = 0, lrn = 0;
@@ -6413,6 +6425,7 @@ static NTSTATUS submit(void *p)
                                 if (a0 != 0 && a1 != 0 && a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue
                                     && a0 >= gprof_min_ts && a1 >= a0) {
                                     u64 dt = a1 - a0;
+                                    if (rec.flags & 0x100) loc_async += dt;
                                     int b = GPROF_COMP_AUX;
                                     if ((rec.flags & 3) == 3) b = GPROF_COMP_MIX;
                                     else if (rec.flags & 1) b = GPROF_COMP_TITLE;
@@ -6443,6 +6456,7 @@ static NTSTATUS submit(void *p)
                                 else if (f_ok) span = f1 - f0;
                                 uint16_t d_only = (uint16_t)(rec.flags & 1);
                                 loc[d_only ? GPROF_REND_DEPTH : GPROF_REND_COLOR] += span;
+                                if (rec.flags & 0x100) loc_async += span;
                                 if (span && rec.rw && rec.rh) {
                                     u64 found = lrn;
                                     for (u64 ri2 = 0; ri2 < lrn; ri2++) {
@@ -6458,12 +6472,14 @@ static NTSTATUS submit(void *p)
                                 if (a0 != 0 && a1 != 0 && a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue
                                     && a0 >= gprof_min_ts && a1 >= a0) {
                                     loc[(rec.flags & 1) ? GPROF_BLIT_SDEPTH : GPROF_BLIT_OTHER] += (a1 - a0);
+                                    if (rec.flags & 0x100) loc_async += (a1 - a0);
                                 }
                             }
                         }
                         for (int b = 0; b < GPROF_CB_WALL_NS; b++) {
                             if (loc[b]) atomic_fetch_add(&gprof_accum[b], loc[b]);
                         }
+                        if (loc_async) atomic_fetch_add(&gprof_async_ticks, loc_async);
                         if (lcn || lrn) {
                             os_unfair_lock_lock(&gprof_hot_lock);
                             for (u64 ci = 0; ci < lcn; ci++) {

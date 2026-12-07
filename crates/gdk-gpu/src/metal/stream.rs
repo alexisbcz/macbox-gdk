@@ -73,6 +73,9 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// lane: the D3D12 queue type the following work came from
+    /// (`MACBOX_METAL_STATS>=2` GPU profile only).
+    Tag = 32,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -223,6 +226,10 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// A [`Kind::Tag`] command's words for `lane`.
+    pub(crate) const fn tag_words(lane: u64) -> [u64; 2] {
+        [Kind::Tag as u64 | (2u64 << 16), lane]
+    }
     /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
