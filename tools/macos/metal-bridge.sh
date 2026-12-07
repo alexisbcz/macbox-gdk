@@ -4201,6 +4201,8 @@ static NTSTATUS submit(void *p)
             async_lane = (v && v[0] == '1') ? 1 : 0;
         }
         int in_async = 0, compute_async = 0, blit_async = 0, async_cb_synced = 0;
+        // Async encoders ended since the direct lane last joined them.
+        static int async_unjoined = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
@@ -4266,8 +4268,8 @@ static NTSTATUS submit(void *p)
         } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:(compute_async ? afence : fence)]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; if (!compute_async) { rfence_armed = rfence_skipped; rfence_skipped = 0; if (!rfence_armed) render_barrier_pending = 0; } compute_async = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:(blit_async ? afence : fence)]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; if (!blit_async) { rfence_armed = 0; render_barrier_pending = 0; } blit_async = 0; gprof_cur = -1; }
+#define END_COMPUTE if (compute) { if (compute_async) async_unjoined = 1; [compute updateFence:(compute_async ? afence : fence)]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; if (!compute_async) { rfence_armed = rfence_skipped; rfence_skipped = 0; if (!rfence_armed) render_barrier_pending = 0; } compute_async = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { if (blit_async) async_unjoined = 1; [blit updateFence:(blit_async ? afence : fence)]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; if (!blit_async) { rfence_armed = 0; render_barrier_pending = 0; } blit_async = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; barrier_since_render = 0; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
@@ -6007,7 +6009,10 @@ static NTSTATUS submit(void *p)
                             want_async = 0;
                         i += l;
                     }
-                    int join = want_async ? (sync || !async_cb_synced) : sync;
+                    // The direct lane joins only async work it has not joined yet
+                    // (ending an open async encoder first so it counts).
+                    if (!want_async && sync && in_async) { END_COMPUTE END_BLIT }
+                    int join = want_async ? (sync || !async_cb_synced) : (sync && async_unjoined);
                     if (want_async != in_async || join) { END_COMPUTE END_BLIT END_RENDER }
                     if (join) {
                         id<MTLBlitCommandEncoder> jb = [commands blitCommandEncoder];
@@ -6018,6 +6023,7 @@ static NTSTATUS submit(void *p)
                         [jb endEncoding];
                         cb_encoded = 1;
                         if (want_async) async_cb_synced = 1;
+                        else async_unjoined = 0;
                         st_lane_joins++;
                     }
                     in_async = want_async;
