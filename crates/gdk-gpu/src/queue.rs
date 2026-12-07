@@ -404,6 +404,12 @@ fn kind(queue: usize) -> u32 {
     self::queue(queue as This).kind
 }
 
+/// A queue's D3D12 command list type (0 direct, 2 compute, 3 copy).
+#[cfg(windows)]
+pub(crate) fn queue_kind(queue: This) -> u32 {
+    kind(queue as usize)
+}
+
 /// What queues did with held work since the last presented frame.
 #[cfg(windows)]
 #[derive(Default)]

@@ -102,6 +102,26 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - `MACBOX_VIEW_CACHE_TYPED=1`: typed buffer views enter the view cache as a `Weak<TypedView>`. A hit refreshes `last_used` and gives the slot its strong reference back, so `evict_unused_typed` still sees live views. A view evicted in the meantime is a miss.
 - All 89 synthetic Metal tests pass with the switch both off and on.
 
+## E010 — Typed-view cache plus hardware RT (first try)
+
+- **Build:** `80817e7`, E009 settings plus `MACBOX_VIEW_CACHE_TYPED=1`, `MACBOX_METAL_HW_RT=1` and `MACBOX_METAL_HW_RT_SHADERS=1`. Local log `macbox-performance/e010/launch.log`.
+- **Typed cache:** Misses fell from 7,435 to about 970 per frame, and miss CPU from 11.2 to 2.6–3.4 ms. Sync wall time stayed at 9.6 ms, but the host is not the bottleneck at this speed.
+- **Hardware RT:** It was active (about 26k BLAS and 2k TLAS builds). Steady state was 22.5 FPS with 43.4 ms of GPU per frame, against E009's 23.5 and 41. **This run is invalid for RT:** the translation cache key did not include `MACBOX_METAL_HW_RT_SHADERS`, so cached translations without the RayQuery substitution were reused (fixed later, see E014).
+
+## E011 — GPU profile (`MACBOX_METAL_STATS=2`)
+
+- **Settings:** E009 plus the typed cache. 23.6 FPS, the same as E009, so the profiler costs nothing measurable.
+- **GPU breakdown per frame:** 41.2 ms of command-buffer time. Compute: title 16.9 ms, title mixed with our clamps 9.1, aux 0.2. Render: vertex 4.8, fragment 9.9, depth 3.1, color 11.0. MetalFX 0.5. Blits 0.5. About 25.5 ms of the compute sits in about 53 encoders per frame that mix pipelines. The main 1280×720 color passes (37 per frame) take about 9 ms.
+
+## E012 — Per-pipeline GPU profile (`MACBOX_METAL_STATS=3`)
+
+- Splitting encoders per pipeline costs about 6 ms of GPU (17.9 FPS). The 12 hottest compute pipelines total only about 8.8 of 31.8 ms (largest 1.34 ms), so compute time is spread across many large translated programs (40–280 KB of DXIL). No single shader is worth hand-tuning.
+
+## E013 — Shader converter without globally coherent views (`MACBOX_METAL_IR_COHERENT=0`)
+
+- **Change:** New switches `MACBOX_METAL_IR_COHERENT=0|1` and `MACBOX_METAL_IR_BOUNDS=0|1`, folded into the IR cache key and directory tag. All 89 Metal tests pass with each.
+- **Result:** The switch was confirmed active (new cache directory). It ran at 23.3–24.0 FPS, with title compute at 16.6 ms against 16.9. **No effect:** coherence is not what makes compute slow. The switch stays opt-in.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
