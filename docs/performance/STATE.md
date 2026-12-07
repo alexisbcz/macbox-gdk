@@ -15,11 +15,11 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: E010 running (batch 3: `MACBOX_VIEW_CACHE_TYPED=1`, `MACBOX_METAL_HW_RT=1`, `MACBOX_METAL_HW_RT_SHADERS=1`)
-- Base and working commits: `macbox-perf-srt` at `80817e7`, which merges `srt54558/main` `4cfa0af` (worktree `/Users/alex/game/macbox-host`)
-- Current process and log: E010, `macbox-performance/e010/launch.log`
-- Last verified result: E009: 23.5 FPS median in the heavy scene with default switches, GPU-bound (41 ms of GPU per 42 ms frame). Earlier 6–10 FPS runs most likely ran under machine contention. The fence round trip is ruled out; 93% of view-cache misses were typed buffer views
-- Next concrete action: compare E010 with an E009-settings control run (ABBA). If GPU time drops with HW RT and the image is correct, adopt it. Then profile GPU buckets (`MACBOX_METAL_STATS=2`) to find the largest GPU cost
+- Active experiment and phase: none running. Best configuration so far: `MACBOX_METAL_FAST_IR=2 MACBOX_METAL_LOOSE_FENCE=1 MACBOX_VIEW_CACHE_TYPED=1` on the bench preset (`MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1`)
+- Base and working commits: `macbox-perf-srt` (worktree `/Users/alex/game/macbox-host`), which merges `srt54558/main` `4cfa0af`
+- Current process and log: game stopped after E018
+- Last verified result: E017, 25.6–25.9 FPS with 37.6 ms of GPU per frame, in normal power mode (on battery). E018 repeated it on AC in Low Power Mode at 7.4 FPS. **The machine's AC profile has Low Power Mode on**, which explains all earlier variance
+- Next concrete action: benchmark only in normal power mode (the operator decides the AC power setting). GPU-side candidates: an async-compute Metal queue (at most about 9% of the stream words), finding which part of FAST_IR=2 gains, and store-action discards
 - Working rule from the operator: batch code changes and validate with workspace and synthetic tests, then run the game once per batch rather than once per change
 - Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
 - Pending checks, local commits or push: none

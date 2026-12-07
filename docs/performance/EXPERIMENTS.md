@@ -143,6 +143,13 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Result:** Steady **25.6–25.9 FPS** with 37.6 ms of GPU per frame (compute title 16.1, mix 8.3; fragment 9.4). That is about +2 FPS over E016 and +2.3 over E009. Snapshots at frames 4800 and 7200 match E016's picture. Mode 2 drops bounds checks, sample-NaN-to-zero, inf-to-NaN positions, position invariance, coherence and FP64 emulation. E013 showed coherence alone does nothing, so the gain comes from the rest.
 - **Note:** The benchmark scene is the opening shot, which the title loops while it waits. It is the heavy window all runs since E003 have measured.
 
+## E018 — Repeat of the E017 configuration: power mode found as the source of variance
+
+- **Result:** 7.2–7.6 FPS (135 ms frames). GPU encoder time was 42.6 ms (like the fast runs), but command buffers sat 63 ms per frame in GPU gaps. Host work slowed down across the board: bridge encoding 30.5 ms per frame against 8.4, sync 16.9 ms against 9.7, full uploads 5.0 ms against 1.0.
+- **Cause:** `pmset -g custom` shows **AC Power `powermode 1` (Low Power Mode)** and Battery `powermode 0` (automatic). The power log puts E003–E008 (6–10 FPS) and E018 on AC, and E009–E017 (22.5–25.9 FPS) on battery. All earlier "run-to-run variance" was the power mode, not the code. Comparisons are valid only within one power mode.
+- **Queues:** Per frame, the direct queue gets 10 calls, 200 segments and 166k stream words; the compute queue gets 7 calls, 9 segments and 16k words (about 9% of the words). An async-compute Metal queue could overlap at most that share.
+- **Rule from here:** Record `pmset -g | grep powermode` and the power source with every run. GPU-side changes can also be compared by encoder GPU time (`enc_sum`), which depends little on the host.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
