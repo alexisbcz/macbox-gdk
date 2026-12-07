@@ -10,6 +10,14 @@ Append a short record after every experiment, including inconclusive runs. Updat
 - **Decision:** Prioritize queue scheduling and dependencies. Current traces do not identify the cause and do not cover every submission.
 - **Validation and checkpoint:** [Synthetic trace validation](FIRST-PROFILE.md) · [Pushed aggregate](https://github.com/alexisbcz/macbox-gdk/commit/bc8e658)
 
+## E002 — Instrumented replay with shared-event wait trace
+
+- **Question:** Do the long commit-to-start delays from E001 also stall the CPU, and is the submit worker starved or saturated?
+- **Build and evidence:** `042a385` (adds `wait trace` for `wait_serial` CPU waits ≥ threshold), same launcher and settings as E001, `MACBOX_METAL_STATS=1`, `MACBOX_METAL_SUBMIT_TRACE_MS=10`. Local log `macbox-performance/e002/launch.log` (run ended 14:09 local).
+- **Result:** 23 five-second summaries with ≥ 50 ms GPU time: median 3.39 FPS, median GPU counter 74 ms/frame. The submit worker's idle wait (`sub_wait`) had a median of 180 ms per frame and p95 714 ms, so the submit thread was mostly idle waiting for title work. 1,356 CPU waits on the shared event exceeded the threshold: median 16 ms, p95 38 ms, max 101 ms, 26 s in total. Long frames reported a median of 255 guarded-page exceptions; 194 of 206 sampled write faults per frame were on descriptor heaps.
+- **Interpretation:** The frame is latency-bound. The title repeatedly blocks on GPU completion for short submissions, and the host does not keep the GPU fed between those round trips. GPU execution alone does not explain the frame time. Descriptor-heap write faults are a measurable recurring host cost.
+- **Decision:** Test the `srt54558/macbox-gdk` fork (E003), which moves eviction off the submit thread, enables concurrent compute, reduces descriptor-heap write-fault contention and cuts encoder count. If it improves the matched scene, bisect its commits into reviewable changes on top of `macbox-perf`.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.

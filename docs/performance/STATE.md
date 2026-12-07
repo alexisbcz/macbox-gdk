@@ -15,10 +15,10 @@
 
 Replace this section's current values before starting a long run and after every material result.
 
-- Active experiment and phase: E002, instrumented replay running
-- Base and working commits: E001 benchmark build `d0057a2`; fetch `macbox-perf` for current head
-- Current process and log: E002 replay at `/Users/alex/game/macbox-performance/e002/launch.log`; verify the live process on open
-- Last verified result: [E001](EXPERIMENTS.md#e001--instrumented-restart)
-- Next concrete action: summarize the E002 heavy window, matching shared-event target serials with completed submission records
-- Blockers and recovery: none recorded; use bridge tracing if Instruments is unavailable
-- Pending checks, local commits or push: verify on open
+- Active experiment and phase: E003, A/B of the `srt54558/macbox-gdk` fork (`b45df64`, 46 commits ahead of upstream main) against the E002 baseline
+- Base and working commits: baseline `042a385` (E002); variant worktree `/Users/alex/game/macbox-srt`, branch `exp/srt-main`
+- Current process and log: launched 14:57 local with `macbox-srt/target/fps-launch.sh` (isolated cache copy `metal-cache-srt`); log `/Users/alex/game/macbox-performance/e003/launch.log`
+- Last verified result: [E002](EXPERIMENTS.md#e002--instrumented-replay-with-shared-event-wait-trace)
+- Next concrete action: compare the same warm slow scene (first summaries with ≥ 50 ms GPU) against E002; check GPU errors, skips and memory
+- Blockers and recovery: the fork lacks PRs #93/#98/#83/#92 from `macbox-perf`; if it hits Metal OOM at world entry, merge `macbox-perf` into the worktree
+- Pending checks, local commits or push: none
