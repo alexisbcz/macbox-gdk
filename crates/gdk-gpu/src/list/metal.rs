@@ -817,12 +817,12 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
 /// RAII guard for a `Segment` handed to the Metal submission queue: keeps
 /// `Segment::in_flight > 0` until the GPU completes the submission so
 /// [`release_buried_segment_pins`] never unpins handles in use by the GPU.
-pub(crate) struct SubmittedSegment(Arc<Segment>, u8);
+pub(crate) struct SubmittedSegment(Arc<Segment>, u8, bool);
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self(segment, 0)
+        Self(segment, 0, false)
     }
 
     /// The D3D12 queue type it was submitted to (for the GPU profile's lanes).
@@ -833,6 +833,17 @@ impl SubmittedSegment {
 
     pub(crate) fn lane(&self) -> u8 {
         self.1
+    }
+
+    /// Marks it as ordered after the other lane's work so far (a D3D12
+    /// fence or memory wait it passed: `MACBOX_METAL_ASYNC_LANE`).
+    pub(crate) fn with_sync(mut self) -> Self {
+        self.2 = true;
+        self
+    }
+
+    pub(crate) fn sync(&self) -> bool {
+        self.2 || !self.0.waits.is_empty()
     }
 }
 

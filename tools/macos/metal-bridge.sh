@@ -82,6 +82,12 @@ static id<MTLSharedEvent> event;
 // vertex/mesh tiling with the prior pass's fragment stage on Apple Silicon TBDR.
 static id<MTLFence> fence;
 static id<MTLFence> rfence;
+// `MACBOX_METAL_ASYNC_LANE=1`: the D3D12 compute queue's compute and blit
+// encoders wait for and update `afence` alone (`K_TAG` lane 2), so direct
+// work encoded after them may overlap them; lane changes the title ordered
+// (`K_TAG` sync bit) and each command buffer's first async work go through
+// an empty blit that joins both fences.
+static id<MTLFence> afence;
 static int rfence_armed;
 static int render_barrier_pending;
 static id<MTLResidencySet> residency;
@@ -397,7 +403,7 @@ static u64 now_ns(void)
 static int metal_stats = -1;
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
-    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged, compute_loose;
+    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged, compute_loose, lane_joins, lane_async;
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_c_imp, barriers_c_narrow, barriers_c_res, barriers_c_skip, barriers_r, sync_depth, clear_uav, res_commits;
@@ -635,7 +641,7 @@ static void stats_maybe_report_locked(void)
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f loose=%.1f res_commit=%.2f(%.2fms) "
+            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f loose=%.1f lanes(async=%.1f joins=%.1f) res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
@@ -646,7 +652,7 @@ static void stats_maybe_report_locked(void)
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
             gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_c_narrow / f, gstats.barriers_c_res / f, gstats.barriers_c_skip / f, gstats.barriers_r / f,
-            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f, gstats.compute_loose / f,
+            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f, gstats.compute_loose / f, gstats.lane_async / f, gstats.lane_joins / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
             gap_n02 / f, gap_n2 / f, gap_max * 1e-6,
@@ -1005,6 +1011,7 @@ static NTSTATUS init(void *p)
             event = [device newSharedEvent];
             fence = [device newFence];
             rfence = [device newFence];
+            afence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"macbox";
             rd.initialCapacity = 512;
@@ -2329,6 +2336,7 @@ static NTSTATUS present(void *p)
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (rfence_armed) [encoder waitForFence:rfence beforeStages:MTLRenderStageFragment];
+        if (afence) [encoder waitForFence:afence beforeStages:MTLRenderStageFragment];
         if (letterboxed) {
             [encoder setViewport:vp];
             [encoder setScissorRect:sc];
@@ -4175,7 +4183,7 @@ static NTSTATUS submit(void *p)
         }
         int st_on = stats_enabled();
         u64 st_enc_t0 = st_on ? now_ns() : 0;
-        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0, st_loose = 0;
+        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0, st_loose = 0, st_lane_joins = 0, st_lane_async = 0;
         // `MACBOX_METAL_LOOSE_FENCE=1`: a compute encoder after a render pass
         // with no title barrier since that pass ended does not wait for it
         // (D3D12 orders work only across barriers); the render fence stays
@@ -4187,6 +4195,12 @@ static NTSTATUS submit(void *p)
         }
         int barrier_since_render = 1, rfence_skipped = 0;
         u64 cur_lane = 0;
+        static int async_lane = -1;
+        if (async_lane < 0) {
+            const char *v = getenv("MACBOX_METAL_ASYNC_LANE");
+            async_lane = (v && v[0] == '1') ? 1 : 0;
+        }
+        int in_async = 0, compute_async = 0, blit_async = 0, async_cb_synced = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
@@ -4252,8 +4266,8 @@ static NTSTATUS submit(void *p)
         } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = rfence_skipped; rfence_skipped = 0; if (!rfence_armed) render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
+#define END_COMPUTE if (compute) { [compute updateFence:(compute_async ? afence : fence)]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; if (!compute_async) { rfence_armed = rfence_skipped; rfence_skipped = 0; if (!rfence_armed) render_barrier_pending = 0; } compute_async = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { [blit updateFence:(blit_async ? afence : fence)]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; if (!blit_async) { rfence_armed = 0; render_barrier_pending = 0; } blit_async = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; barrier_since_render = 0; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
@@ -4270,9 +4284,11 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            [compute waitForFence:fence]; \
+            compute_async = in_async; \
+            if (compute_async) [compute waitForFence:afence]; \
+            else { [compute waitForFence:fence]; \
             if (rfence_armed && loose_fence && !barrier_since_render) { rfence_skipped = 1; st_loose++; } \
-            else if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            else if (rfence_armed) [compute waitForFence:rfence]; } st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
                 fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)compute methodForSelector:sel_c_pipe]; \
@@ -4294,7 +4310,9 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
-            [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
+            blit_async = in_async; \
+            if (blit_async) [blit waitForFence:afence]; \
+            else { [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; } st_benc++; cb_encoded = 1; }
 #define FLUSH_RESIDENCY() do { \
             u64 _rc0 = trace_enabled ? now_ns() : 0; \
             u64 _ra = commit_residency_added(st_on || trace_enabled, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns, trace_enabled ? &trace.residency_bytes : NULL); \
@@ -5969,12 +5987,44 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
-            case K_TAG:
+            case K_TAG: {
                 if (len != 2) { ok = 0; break; }
+                u64 lane = o[0] & 0xff;
+                int sync = (int)((o[0] >> 8) & 1);
                 // A new lane starts new compute/blit encoders so each is one lane's.
-                if (o[0] != cur_lane && gprof_sb) { END_COMPUTE END_BLIT }
-                cur_lane = o[0];
+                if (lane != cur_lane && gprof_sb) { END_COMPUTE END_BLIT }
+                cur_lane = lane;
+                if (async_lane && afence) {
+                    // Work that renders, upscales, resolves or moves data to or
+                    // from the CPU stays on the direct lane.
+                    int want_async = lane == 2;
+                    for (u64 i = at + len; want_async && i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
+                        if (l == 0 || sk == K_TAG) break;
+                        if (sk == K_PASS || sk == K_END_PASS || sk == K_SPATIAL_UPSCALE || sk == K_TEMPORAL_UPSCALE
+                            || sk == K_RESOLVE || sk == K_METALFX_INTERPOLATE || sk == K_UPLOAD || sk == K_DOWNLOAD
+                            || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_DRAW_MESH || sk == K_DRAW_GEOMETRY)
+                            want_async = 0;
+                        i += l;
+                    }
+                    int join = want_async ? (sync || !async_cb_synced) : sync;
+                    if (want_async != in_async || join) { END_COMPUTE END_BLIT END_RENDER }
+                    if (join) {
+                        id<MTLBlitCommandEncoder> jb = [commands blitCommandEncoder];
+                        [jb waitForFence:fence];
+                        if (rfence_armed) [jb waitForFence:rfence];
+                        [jb waitForFence:afence];
+                        [jb updateFence:(want_async ? afence : fence)];
+                        [jb endEncoding];
+                        cb_encoded = 1;
+                        if (want_async) async_cb_synced = 1;
+                        st_lane_joins++;
+                    }
+                    in_async = want_async;
+                    if (in_async) st_lane_async++;
+                }
                 break;
+            }
             case K_METALFX_INTERPOLATE: {
                 if (len != 14) { ok = 0; break; }
                 id<MTLTexture> color_t = o[1] ? OBJ(o[1]) : nil;
@@ -6346,6 +6396,8 @@ static NTSTATUS submit(void *p)
             gstats.render_pipelined += st_rpipe;
             gstats.render_merged += st_rmerge;
             gstats.compute_loose += st_loose;
+            gstats.lane_joins += st_lane_joins;
+            gstats.lane_async += st_lane_async;
             gstats.blit_enc += st_benc;
             gstats.dispatches += st_disp;
             gstats.draws += st_draw;

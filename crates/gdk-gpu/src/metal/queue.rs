@@ -419,9 +419,10 @@ fn pump(s: &mut State) -> u32 {
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         let mut cur_lane = lane;
         for (segment, need_barrier) in items {
-            if gpu_profile_on() && u64::from(segment.lane()) != cur_lane {
+            if gpu_profile_on() && (u64::from(segment.lane()) != cur_lane || segment.sync()) {
                 cur_lane = u64::from(segment.lane());
-                batch_words.extend_from_slice(&super::Stream::tag_words(cur_lane));
+                let sync = if segment.sync() { 1u64 << 8 } else { 0 };
+                batch_words.extend_from_slice(&super::Stream::tag_words(cur_lane | sync));
             }
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
@@ -518,6 +519,18 @@ fn pump(s: &mut State) -> u32 {
     };
     let mut run = |queue: usize, segments: Vec<SubmittedSegment>| {
         let lane = if gpu_profile_on() { u64::from(crate::queue::queue_kind(queue as This)) } else { 0 };
+        let mut segments = segments;
+        if async_lane_on() {
+            let mut need = NEED_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = need.iter().position(|&q| q == queue) {
+                need.swap_remove(at);
+                drop(need);
+                if !segments.is_empty() {
+                    let first = segments.remove(0).with_sync();
+                    segments.insert(0, first);
+                }
+            }
+        }
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
@@ -527,6 +540,12 @@ fn pump(s: &mut State) -> u32 {
         let lane = match queue {
             Some(q) if gpu_profile_on() => u64::from(crate::queue::queue_kind(q as This)),
             _ => 255,
+        };
+        let segments = if async_lane_on() {
+            // Joined pieces pass waits across queues: each piece syncs.
+            segments.into_iter().map(|(s, b)| (s.with_sync(), b)).collect::<Vec<_>>()
+        } else {
+            segments
         };
         submit_batch(lane, segments.into_iter().map(|(s, _)| (s, true)).collect());
     };
@@ -601,13 +620,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 /// on the front thread with `MACBOX_METAL_FRONT_THREAD=1`).
 fn execute_segments(queue: This, mut segments: Vec<SubmittedSegment>) {
     workers();
+    if gpu_profile_on() {
+        let lane = crate::queue::queue_kind(queue) as u8;
+        segments = segments.into_iter().map(|s| s.with_lane(lane)).collect();
+    }
     let timed = stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         let k = crate::queue::queue_kind(queue) as usize;
-        if gpu_profile_on() {
-            segments = segments.into_iter().map(|s| s.with_lane(k as u8)).collect();
-        }
         EXEC_BY_KIND[k.min(3)].fetch_add(1, Ordering::Relaxed);
         EXEC_SEGS_BY_KIND[k.min(3)].fetch_add(segments.len() as u64, Ordering::Relaxed);
         let words: usize = segments.iter().map(|s| s.stream.words().len()).sum();
@@ -755,11 +775,27 @@ static REAP_NS: AtomicU64 = AtomicU64::new(0);
 static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
-/// `MACBOX_METAL_STATS>=2`: the bridge's GPU profile (lanes are tagged for it).
+/// Whether stream chunks carry their queue's lane ([`super::Stream::tag_words`]):
+/// for the bridge's GPU profile (`MACBOX_METAL_STATS>=2`) or its async lane
+/// (`MACBOX_METAL_ASYNC_LANE=1`).
 fn gpu_profile_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MACBOX_METAL_STATS").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n >= 2))
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_STATS").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n >= 2)
+            || async_lane_on()
+    })
 }
+
+/// `MACBOX_METAL_ASYNC_LANE=1`: the D3D12 compute queue's work orders on its
+/// own Metal fence, so later direct-queue work may overlap it; the two sync
+/// only where the title's fence or memory waits say so.
+fn async_lane_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_ASYNC_LANE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Queues whose next segment follows a fence wait (ordered after the other lane).
+static NEED_SYNC: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(crate) fn stats_timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -904,6 +940,12 @@ fn wait_now(queue: This, fence: This, value: u64) {
     }
     complete();
     let mut s = state();
+    if async_lane_on() {
+        let mut need = NEED_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+        if !need.contains(&(queue as usize)) {
+            need.push(queue as usize);
+        }
+    }
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
     pump(&mut s);
 }
