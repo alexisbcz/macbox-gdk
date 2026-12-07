@@ -26,6 +26,13 @@ Append a short record after every experiment, including inconclusive runs. Updat
 - **Warm run:** It reached the heavy scene at 3–4 FPS with 82 ms of GPU time and zero skips. GPU time then grew to 1.7 s, 3.5 s and 5.4 s per frame. The device reached 17.5 of 17.8 GiB working set and Metal began ignoring command buffers (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`). Afterwards the GPU did no work.
 - **Decision:** Reject the fork's defaults as a whole on this 24 GB Mac without a texture-memory cap. Next, E003b reruns with the fork's own 24 GB bench preset (`MAX_TEX_DIM=256`, RT compression, frame generation off). If it is stable, port its host-side changes one at a time onto `macbox-perf`, which keeps PR #93's mip drop.
 
+## E003b — Fork with its own 24 GB bench preset
+
+- **Setup:** As E003 plus `MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_METALFX_FG=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_METAL_STATS=1`, warm cache. Local log `macbox-performance/e003/bench-preset.log`.
+- **Result:** 35 summaries over 3 minutes in the heavy scene (window starts at the first summary with ≥ 30 ms GPU): median **9.86 FPS** (min 5.86, max 12.13), median frame 101 ms, p90 123 ms, median GPU 45 ms. Submit-worker idle fell to 63 ms per frame from 254 ms in E002. Up to 175 skipped operations per summary (303 in total), zero GPU errors and no ignored command buffers. Live textures were about 1.2 GB, compared with 5.9 GB in E002.
+- **Caveats:** Not a single-variable change. The 256 px streamed-texture cap reduces texture detail and memory, and visual output could not be checked because screen capture is unavailable to this session. Frame generation was off in both runs.
+- **Decision:** The best measured configuration so far, at about 2.9× baseline. E003c reruns with a 1024 px cap to separate the cap's contribution from the fork's code changes.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
