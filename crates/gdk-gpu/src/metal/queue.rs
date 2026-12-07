@@ -252,6 +252,19 @@ pub(crate) fn present(
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    if front_on() {
+        front_push(FrontOp::Present(frame, size, texture, overlay));
+        return;
+    }
+    present_now(frame, size, texture, overlay);
+}
+
+fn present_now(
+    frame: u64,
+    size: Option<(u32, u32)>,
+    texture: Option<Arc<super::texture::MetalTexture>>,
+    overlay: Option<Arc<super::texture::MetalTexture>>,
+) {
     let Some(m) = super::metal() else {
         return;
     };
@@ -539,6 +552,20 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    // The lists' segments are taken now: the title may reset a list as soon
+    // as ExecuteCommandLists returns.
+    let segments: Vec<SubmittedSegment> = lists.iter().flat_map(|&l| crate::list::metal::segments(l)).collect();
+    if front_on() {
+        crate::fence::keep(queue);
+        front_push(FrontOp::Execute(queue as usize, segments));
+        return;
+    }
+    execute_segments(queue, segments);
+}
+
+/// [`execute`]'s work once its segments are taken (on the title's thread, or
+/// on the front thread with `MACBOX_METAL_FRONT_THREAD=1`).
+fn execute_segments(queue: This, segments: Vec<SubmittedSegment>) {
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -563,13 +590,114 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     upload_viewed();
     let mut s = state();
-    for &list in lists {
-        for segment in crate::list::metal::segments(list) {
-            let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(segment, waits));
-        }
+    for segment in segments {
+        let waits = segment.waits.clone();
+        s.held.push(queue as usize, Item::Segment(segment, waits));
     }
     pump(&mut s);
+}
+
+/// A queue operation the title made, run in the title's order on the front
+/// thread (`MACBOX_METAL_FRONT_THREAD=1`). Queues and fences are kept
+/// (`crate::fence::keep`) until their operation has run.
+enum FrontOp {
+    Execute(usize, Vec<SubmittedSegment>),
+    Signal(usize, usize, u64),
+    Wait(usize, usize, u64),
+    Present(u64, Option<(u32, u32)>, Option<Arc<super::texture::MetalTexture>>, Option<Arc<super::texture::MetalTexture>>),
+}
+
+struct Front {
+    ops: VecDeque<FrontOp>,
+    /// Operations taken but not yet finished, and presents queued or running.
+    running: bool,
+    presents: u32,
+}
+
+static FRONT: Mutex<Front> = Mutex::new(Front { ops: VecDeque::new(), running: false, presents: 0 });
+static FRONT_CV: Condvar = Condvar::new();
+/// Signalled when the front thread finishes an operation.
+static FRONT_DONE_CV: Condvar = Condvar::new();
+
+/// `MACBOX_METAL_FRONT_THREAD=1`: ExecuteCommandLists, queue Signal and Wait
+/// and PresentX return once their operation is queued; one thread of ours
+/// runs them in order (descriptor-heap sync, texture uploads, holding and
+/// pumping), off the title's render thread. D3D12 forbids the title from
+/// changing descriptors or memory that submitted work uses until the work
+/// finishes, so syncing them later, but before encoding, reads the same
+/// bytes. PresentX waits while a previous frame's present is still queued.
+fn front_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MACBOX_METAL_FRONT_THREAD");
+        if on {
+            tracing::info!("MACBOX_METAL_FRONT_THREAD=1: queue operations run on a front thread, in the title's order");
+        }
+        on
+    })
+}
+
+fn front_push(op: FrontOp) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("macbox metal front".into()).spawn(front_worker);
+    });
+    let mut f = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(op, FrontOp::Present(..)) {
+        // Keep the title at most one frame ahead of the front thread.
+        while f.presents >= 1 {
+            f = FRONT_DONE_CV.wait(f).unwrap_or_else(|e| e.into_inner());
+        }
+        f.presents += 1;
+    }
+    f.ops.push_back(op);
+    FRONT_CV.notify_one();
+}
+
+fn front_worker() {
+    loop {
+        let op = {
+            let mut f = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+            while f.ops.is_empty() {
+                f.running = false;
+                FRONT_DONE_CV.notify_all();
+                f = FRONT_CV.wait(f).unwrap_or_else(|e| e.into_inner());
+            }
+            f.running = true;
+            f.ops.pop_front().unwrap()
+        };
+        let was_present = matches!(op, FrontOp::Present(..));
+        match op {
+            FrontOp::Execute(queue, segments) => {
+                execute_segments(queue as This, segments);
+                crate::fence::let_go(queue as This);
+            }
+            FrontOp::Signal(queue, fence, value) => {
+                signal_now(queue as This, fence as This, value);
+                crate::fence::let_go(fence as This);
+                crate::fence::let_go(queue as This);
+            }
+            FrontOp::Wait(queue, fence, value) => {
+                wait_now(queue as This, fence as This, value);
+                crate::fence::let_go(fence as This);
+                crate::fence::let_go(queue as This);
+            }
+            FrontOp::Present(frame, size, texture, overlay) => present_now(frame, size, texture, overlay),
+        }
+        let mut f = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+        if was_present {
+            f.presents = f.presents.saturating_sub(1);
+        }
+        FRONT_DONE_CV.notify_all();
+    }
+}
+
+/// Whether the front thread has queue operations left to run.
+fn front_busy() -> bool {
+    front_on() && {
+        let f = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+        f.running || !f.ops.is_empty()
+    }
 }
 
 /// CPU time in [`upload_viewed`] (ns).
@@ -675,6 +803,16 @@ fn upload_viewed() {
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
+    if front_on() {
+        crate::fence::keep(queue);
+        crate::fence::keep(fence);
+        front_push(FrontOp::Signal(queue as usize, fence as usize, value));
+        return;
+    }
+    signal_now(queue, fence, value);
+}
+
+fn signal_now(queue: This, fence: This, value: u64) {
     workers();
     complete();
     let mut s = state();
@@ -693,6 +831,19 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     if crate::fence::value(fence) >= value {
         return;
     }
+    if front_on() {
+        crate::fence::keep(queue);
+        crate::fence::keep(fence);
+        front_push(FrontOp::Wait(queue as usize, fence as usize, value));
+        return;
+    }
+    wait_now(queue, fence, value);
+}
+
+fn wait_now(queue: This, fence: This, value: u64) {
+    if crate::fence::value(fence) >= value {
+        return;
+    }
     complete();
     let mut s = state();
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
@@ -708,6 +859,9 @@ pub(crate) fn run_ready() {
 
 /// [`run_ready`]'s pump unless another thread is at it (a title polling a fence).
 pub(crate) fn run_ready_if_free() {
+    if front_busy() {
+        return;
+    }
     if let Some(mut s) = try_state() {
         pump(&mut s);
     }

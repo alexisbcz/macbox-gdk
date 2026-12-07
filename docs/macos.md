@@ -60,7 +60,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_METAL_SUBMIT_TRACE_MS=<ms>` | Log successful title submissions above this entry-to-GPU-end threshold. Includes submit-lock wait, residency-lock and commit durations, the previous completed serial, and monotonic host/GPU timestamps in milliseconds. Also logs CPU shared-event waits above the same threshold with target and observed serials. Use `25` for triage. Off by default. |
+| `MACBOX_METAL_SUBMIT_TRACE_MS=<ms>` | Log successful title submissions above this entry-to-GPU-end threshold. Includes submit-lock wait, the allocations, MiB and time committed to residency sets just before the submission, the previous completed serial, and monotonic host/GPU timestamps in milliseconds. Also logs CPU shared-event waits above the same threshold with target and observed serials. Use `25` for triage. Off by default. |
+| `MACBOX_METAL_FRONT_THREAD=1` | Run ExecuteCommandLists, queue Signal and Wait and PresentX on one thread of ours, in the title's order, so descriptor-heap sync and texture uploads leave the title's render thread. Command lists are still read when the title submits them. PresentX waits while the previous frame's present is queued. Experimental, off by default. |
+| `MACBOX_VIEW_CACHE_WRAP_CHECK=gone` | Keep a cached descriptor view of a wrap until that wrap is released, instead of rebuilding it after any wrap is added. The `cpu breakdown` line reports misses caused by this check as `wrap_stale`. Off by default. |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |

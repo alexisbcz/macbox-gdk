@@ -319,9 +319,11 @@ static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static METAL_SYNC_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// CPU time (summed over sync workers) building views for view-cache misses.
+#[cfg(windows)]
 static METAL_SYNC_MISS_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Adds `ns` of view-cache-miss work to the sync stats.
+#[cfg(windows)]
 pub(crate) fn note_metal_sync_miss_ns(ns: u64) {
     METAL_SYNC_MISS_NS.fetch_add(ns, Ordering::Relaxed);
 }
