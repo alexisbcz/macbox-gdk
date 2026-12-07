@@ -133,6 +133,16 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Queues (new `exec_kind` counter):** Per frame, the direct queue gets 10 `ExecuteCommandLists` calls with 200 segments, and the compute queue 7 calls with 9 segments. The title uses async compute. Our Metal path serializes everything on one queue behind one fence.
 - **Encoders per frame (bridge stats):** 69 compute, 113 render and 29 blit encoders; about 2,470 dispatches (910 indirect); 444 compute memory barriers; command-buffer gaps of only 0.8 ms per frame. The GPU is fully busy running the title's work.
 
+## E016 — Loose render-to-compute fence (`MACBOX_METAL_LOOSE_FENCE=1`) and frame snapshots
+
+- **Changes:** `MACBOX_METAL_SNAPSHOT=<folder>` (with `MACBOX_METAL_SNAPSHOT_EVERY`, default 600) writes the presented picture as a PNG from the bridge, which allows image checks without screen capture. `MACBOX_METAL_LOOSE_FENCE=1` lets a compute encoder skip waiting for the preceding render pass when no title barrier came after it. The render fence stays armed for later passes. Blits, presents and the first compute encoder of a command buffer still wait. All 89 Metal tests pass with the switch both off and on.
+- **Result:** 22 of 69 compute encoders per frame skipped the wait. Steady 24.1–24.2 FPS against 23.5, about +3%. Snapshots at frames 4800 and 5400 show a correct picture, with no flicker or corruption visible in the stills. (Snapshots stay in the local evidence folder; they are not committed.)
+
+## E017 — `MACBOX_METAL_FAST_IR=2` with loose fences
+
+- **Result:** Steady **25.6–25.9 FPS** with 37.6 ms of GPU per frame (compute title 16.1, mix 8.3; fragment 9.4). That is about +2 FPS over E016 and +2.3 over E009. Snapshots at frames 4800 and 7200 match E016's picture. Mode 2 drops bounds checks, sample-NaN-to-zero, inf-to-NaN positions, position invariance, coherence and FP64 emulation. E013 showed coherence alone does nothing, so the gain comes from the rest.
+- **Note:** The benchmark scene is the opening shot, which the title loops while it waits. It is the heavy window all runs since E003 have measured.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
