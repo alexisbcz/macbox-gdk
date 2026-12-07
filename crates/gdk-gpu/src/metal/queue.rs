@@ -826,8 +826,10 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let by: [f64; 4] = std::array::from_fn(|i| EXEC_BY_KIND[i].swap(0, Ordering::Relaxed) as f64 / f);
     let segs: [f64; 4] = std::array::from_fn(|i| EXEC_SEGS_BY_KIND[i].swap(0, Ordering::Relaxed) as f64 / f);
     let kw: [f64; 4] = std::array::from_fn(|i| EXEC_WORDS_BY_KIND[i].swap(0, Ordering::Relaxed) as f64 / f / 1e3);
+    let (discards, dc_loads) = crate::list::metal::take_discard_loads();
+    let (discards, dc_loads) = (discards as f64 / f, dc_loads as f64 / f);
     format!(
-        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} lock_wait={lock_wait:.2}ms comp_lock={comp_lock:.2}ms comp_rounds={comp_rounds:.1} comp_pay={comp_pay:.2}ms fence_ev={ev_n:.1}/{ev_ms:.2}ms fence_polls={polls:.0} exec_kind=[direct={:.1}/{:.0}/{:.0}kw compute={:.1}/{:.0}/{:.0}kw copy={:.1}/{:.0}/{:.0}kw]", by[0], segs[0], kw[0], by[2], segs[2], kw[2], by[3], segs[3], kw[3]
+        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} lock_wait={lock_wait:.2}ms comp_lock={comp_lock:.2}ms comp_rounds={comp_rounds:.1} comp_pay={comp_pay:.2}ms fence_ev={ev_n:.1}/{ev_ms:.2}ms fence_polls={polls:.0} exec_kind=[direct={:.1}/{:.0}/{:.0}kw compute={:.1}/{:.0}/{:.0}kw copy={:.1}/{:.0}/{:.0}kw] discard={discards:.1}/dontcare={dc_loads:.1}", by[0], segs[0], kw[0], by[2], segs[2], kw[2], by[3], segs[3], kw[3]
     )
 }
 

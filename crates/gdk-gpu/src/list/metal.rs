@@ -351,6 +351,11 @@ pub(crate) struct Recording {
     thread_counts: [u32; 3],
     /// The title's vertex buffers by slot (pipelines with input layouts).
     vertex: [Option<VertexView>; 16],
+    /// `MACBOX_METAL_DISCARD_LOAD=1`: textures the title discarded whole
+    /// (`Arc::as_ptr`), with the closed-segment count and stream length at
+    /// the discard. The next pass on one loads it as don't-care only if
+    /// nothing was recorded since ([`Recording::take_discard`]).
+    discarded: Vec<(usize, usize, usize)>,
     /// Depth/stencil textures used in the current segment (keyed by `Arc::as_ptr`).
     twin_uses: std::collections::HashMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments` for the current call.
@@ -989,6 +994,20 @@ impl Recording {
         let p = crate::metal::memory::translate_root_view(va)?;
         caches.root_entries[slot] = RecRootEntry { stamp, va, place: p };
         Some(p)
+    }
+
+    /// Whether texture `t`'s contents were discarded by the title with
+    /// nothing recorded since (so its next load may be don't-care); forgets
+    /// the discard either way.
+    fn take_discard(&mut self, t: &Arc<MetalTexture>) -> bool {
+        let key = Arc::as_ptr(t) as usize;
+        let Some(i) = self.discarded.iter().position(|d| d.0 == key) else { return false };
+        let (_, segs, words) = self.discarded.swap_remove(i);
+        let fresh = segs == self.done.len() && words == self.current.stream.words().len();
+        if fresh {
+            DISCARD_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fresh
     }
 
     fn end_pass(&mut self) {
@@ -2060,6 +2079,8 @@ impl Recording {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
                         cval = c.color;
+                    } else if a.load == 0 && !self.discarded.is_empty() && self.take_discard(&t) {
+                        a.load = 2;
                     }
                     if layers > 1 && a.slice > 0
                         && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2097,6 +2118,9 @@ impl Recording {
                     s_load = 1;
                     sval = c.sval;
                 }
+            } else if !self.discarded.is_empty() && self.take_discard(&t) {
+                d_load = 2;
+                s_load = 2;
             }
             if layers > 1 && a.slice > 0
                 && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -5003,4 +5027,43 @@ mod tests {
         assert!(pins.had_miss, "released segment must force re-resolution");
         assert!(!memory::segment_valid(&pins, 1, 0));
     }
+}
+
+
+/// Passes that loaded a discarded attachment as don't-care
+/// (`MACBOX_METAL_DISCARD_LOAD=1`), since the last [`take_discard_loads`].
+static DISCARD_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whole-resource discards of textures seen, since the last [`take_discard_loads`].
+static DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(discards, don't-care loads)` since the last call.
+pub(crate) fn take_discard_loads() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DISCARDS.swap(0, Relaxed), DISCARD_LOADS.swap(0, Relaxed))
+}
+
+/// Whether `MACBOX_METAL_DISCARD_LOAD=1`: a render pass right after the
+/// title's `DiscardResource` of a whole attachment loads it as don't-care
+/// (its contents are undefined in D3D12), saving the tile load.
+fn discard_load_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_METAL_DISCARD_LOAD"))
+}
+
+/// `DiscardResource(resource, region)` on native Metal: a whole-resource
+/// discard of a texture is noted for the next pass ([`discard_load_on`]).
+pub(crate) fn discard(this: This, resource: This, region: *const u32) {
+    if !discard_load_on() || !region.is_null() {
+        return;
+    }
+    let Some(t) = crate::metal::texture::texture(resource) else { return };
+    DISCARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = Arc::as_ptr(&t) as usize;
+    with_state(this, |r| {
+        let at = (key, r.done.len(), r.current.stream.words().len());
+        match r.discarded.iter_mut().find(|d| d.0 == key) {
+            Some(d) => *d = at,
+            None => r.discarded.push(at),
+        }
+    });
 }
