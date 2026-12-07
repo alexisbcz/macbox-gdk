@@ -397,7 +397,7 @@ static u64 now_ns(void)
 static int metal_stats = -1;
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
-    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged;
+    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged, compute_loose;
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_c_imp, barriers_c_narrow, barriers_c_res, barriers_c_skip, barriers_r, sync_depth, clear_uav, res_commits;
@@ -633,7 +633,7 @@ static void stats_maybe_report_locked(void)
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f res_commit=%.2f(%.2fms) "
+            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f loose=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
@@ -644,7 +644,7 @@ static void stats_maybe_report_locked(void)
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
             gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_c_narrow / f, gstats.barriers_c_res / f, gstats.barriers_c_skip / f, gstats.barriers_r / f,
-            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f,
+            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f, gstats.compute_loose / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
             gap_n02 / f, gap_n2 / f, gap_max * 1e-6,
@@ -1944,6 +1944,88 @@ static void present_fit_rect(
     }
 }
 
+// `MACBOX_METAL_SNAPSHOT=<folder>`: every `MACBOX_METAL_SNAPSHOT_EVERY`
+// presented frames (default 600), the picture as presented is also drawn
+// into a texture of ours and written to `<folder>/frame-<n>.png` once the
+// GPU is done (a check of what reaches the screen without screen capture).
+static const char *snapshot_dir(void)
+{
+    static int once;
+    static char dir[1024];
+    if (!once) {
+        once = 1;
+        const char *v = getenv("MACBOX_METAL_SNAPSHOT");
+        if (v && v[0] == '/' && strlen(v) < sizeof(dir)) {
+            strcpy(dir, v);
+            [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:dir]
+                                      withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+    }
+    return dir[0] ? dir : NULL;
+}
+
+static u64 snapshot_every(void)
+{
+    static u64 every;
+    if (!every) {
+        const char *v = getenv("MACBOX_METAL_SNAPSHOT_EVERY");
+        every = (v && atoll(v) > 0) ? (u64)atoll(v) : 600;
+    }
+    return every;
+}
+
+// Encodes the snapshot of frame `frame` into `commands` after the present
+// pass (which updated `fence`): `src` drawn by `pipeline` at `w`x`h`.
+static void encode_snapshot(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline,
+                            id<MTLTexture> src, NSUInteger w, NSUInteger h, u64 frame)
+{
+    const char *dir = snapshot_dir();
+    if (!dir || !pipeline || !src || !w || !h || layer.pixelFormat != MTLPixelFormatBGRA8Unorm) return;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> shot = [device newTextureWithDescriptor:d];
+    id<MTLBuffer> bytes = [device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+    if (!shot || !bytes) return;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = shot;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [commands renderCommandEncoderWithDescriptor:pass];
+    [enc waitForFence:fence beforeStages:MTLRenderStageFragment];
+    [enc useResource:src usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [enc setRenderPipelineState:pipeline];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:shot sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1) toBuffer:bytes destinationOffset:0
+      destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+    [blit endEncoding];
+    NSString *path = [NSString stringWithFormat:@"%s/frame-%06llu.png", dir, (unsigned long long)frame];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)shot;
+        if (done.status != MTLCommandBufferStatusCompleted) return;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)w
+            pixelsHigh:(NSInteger)h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+            colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:(NSInteger)(w * 4) bitsPerPixel:32];
+        if (!rep) return;
+        const uint8_t *in = bytes.contents;
+        uint8_t *out = rep.bitmapData;
+        for (NSUInteger i = 0; i < w * h; i++) {
+            out[i * 4 + 0] = in[i * 4 + 2];
+            out[i * 4 + 1] = in[i * 4 + 1];
+            out[i * 4 + 2] = in[i * 4 + 0];
+            out[i * 4 + 3] = 255;
+        }
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        [png writeToFile:path atomically:YES];
+    }];
+}
+
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
 // clear to a colour that moves with the frame number when it is 0. The
 // present is committed behind everything submitted before it. `cpu_ns` is
@@ -2270,6 +2352,8 @@ static NTSTATUS present(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        if (__builtin_expect(snapshot_dir() != NULL, 0) && a->frame % snapshot_every() == 0 && pipeline && present_src)
+            encode_snapshot(commands, pipeline, present_src, target.width, target.height, a->frame);
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -4087,7 +4171,17 @@ static NTSTATUS submit(void *p)
         }
         int st_on = stats_enabled();
         u64 st_enc_t0 = st_on ? now_ns() : 0;
-        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0;
+        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0, st_loose = 0;
+        // `MACBOX_METAL_LOOSE_FENCE=1`: a compute encoder after a render pass
+        // with no title barrier since that pass ended does not wait for it
+        // (D3D12 orders work only across barriers); the render fence stays
+        // armed so the next render pass still follows the earlier one.
+        static int loose_fence = -1;
+        if (loose_fence < 0) {
+            const char *v = getenv("MACBOX_METAL_LOOSE_FENCE");
+            loose_fence = (v && v[0] == '1') ? 1 : 0;
+        }
+        int barrier_since_render = 1, rfence_skipped = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
@@ -4153,9 +4247,9 @@ static NTSTATUS submit(void *p)
         } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = rfence_skipped; rfence_skipped = 0; if (!rfence_armed) render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
-#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; barrier_since_render = 0; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -4171,7 +4265,9 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            [compute waitForFence:fence]; \
+            if (rfence_armed && loose_fence && !barrier_since_render) { rfence_skipped = 1; st_loose++; } \
+            else if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
                 fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)compute methodForSelector:sel_c_pipe]; \
@@ -4616,6 +4712,7 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
+                barrier_since_render = 1;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`), skip non-compute
@@ -6237,6 +6334,7 @@ static NTSTATUS submit(void *p)
             gstats.render_enc += st_renc;
             gstats.render_pipelined += st_rpipe;
             gstats.render_merged += st_rmerge;
+            gstats.compute_loose += st_loose;
             gstats.blit_enc += st_benc;
             gstats.dispatches += st_disp;
             gstats.draws += st_draw;
