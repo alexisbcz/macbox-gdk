@@ -150,6 +150,21 @@ A trial merge of `srt/main` into `macbox-perf` produced 42 conflict hunks. Two i
 - **Queues:** Per frame, the direct queue gets 10 calls, 200 segments and 166k stream words; the compute queue gets 7 calls, 9 segments and 16k words (about 9% of the words). An async-compute Metal queue could overlap at most that share.
 - **Rule from here:** Record `pmset -g | grep powermode` and the power source with every run. GPU-side changes can also be compared by encoder GPU time (`enc_sum`), which depends little on the host.
 
+## E019 — Queue lane tags in the GPU profile
+
+- **Change:** Each submitted segment carries a `K_TAG` word with its D3D12 queue type and whether the title waited before it. The GPU profile reports the compute queue's encoder time as `async=`.
+- **Result (AC, Low Power Mode):** The compute queue costs **5.6 ms** of the 41 ms encoder total per frame. That is the most an async lane could hide.
+
+## E020 — Async lane (`MACBOX_METAL_ASYNC_LANE=1`)
+
+- **Change:** Compute and blit encoders from the compute queue wait for and update their own fence (`afence`) instead of the global one, so direct work encoded after them may overlap them. The lanes join through an empty blit at the title's fence and memory waits, and before each command buffer's first async work. Segments that render, upscale, resolve or move data to or from the CPU stay on the direct lane. Every lane joins before a command buffer's completion signal whenever fences are loosened (async lane or loose fence), so completion serials never pass work still running.
+- **Runs (all AC, Low Power Mode, E017 switches plus the async lane):**
+  - E020 and E020d launched while the previous game's memory was still being reclaimed (49% free). Both hit `kIOGPUCommandBufferCallbackErrorOutOfMemory` on the first command buffers (21 errors) and stalled on a light screen. E020b and E020c, launched later, had no errors. **Rule:** `macbox-performance/launch.sh` now waits until the previous game has exited and 70% of memory is free.
+  - E020b: the first version joined lanes at every direct segment with a wait: **209 joins per frame**, enc_sum 48 ms, 4–6 FPS. Joining only async work not yet joined brought it down to 16 joins.
+  - E020c: 7.1–7.9 FPS, enc_sum 42.7 ms, but a snapshot showed **block corruption on a face**. A command buffer could complete (and its serial free its scratch and staging memory) while async work from it was still running.
+  - E020e (with the completion join): 7.6–7.9 FPS, enc_sum 40.4 ms (async 5.4), 9 joins per frame, no GPU errors. Snapshots are clean.
+- **Decision:** Kept as opt-in. In Low Power Mode it is within noise of E018 (7.2–7.6 FPS). Its real gain needs a battery-mode run, where the GPU rather than the host sets the frame time.
+
 ## Entry format
 
 Use an ID, hypothesis, source links and revisions, experiment branch and build SHA, state of caches and exact settings, control and variant, scene and sample boundaries, local evidence location, FPS and frame-time tails, image and memory observations, test results, decision, next runnable action, and pushed ref. Note interrupted runs and what can be recovered. Avoid copying titles, raw logs or identifiers from commercial programs into the ledger.
